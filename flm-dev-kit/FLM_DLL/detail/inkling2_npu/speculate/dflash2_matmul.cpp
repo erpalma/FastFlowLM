@@ -255,11 +255,26 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
     const auto t0 = std::chrono::steady_clock::now();
     int L[8] = {0};
     for (int t = 0; t < T; t++) L[t] = std::max(0, std::min(a - base, A_RING - 1 - t));
+    // the blocks of 256 slots the visible keys (positions [a - Lmax, a), slot = pos mod 2048) are in, per slice: the stream
+    // covers only the blocks b0 .. b0 + nb - 1 (the kernel masks by slot, slot0 = the first slot streamed)
+    int b0[2] = {0, 0}, nbk[2] = {1, 1};
+    {
+        const int n = L[0];
+        int lo[2] = {1 << 30, 1 << 30}, hi[2] = {-1, -1};
+        for (int B = 0; B < 8; B++) {
+            // the cyclic interval [s0, s0 + n) against the block [256 B, 256 B + 256)
+            const int s0 = (a - n) & (A_RING - 1);
+            const bool act = n > 0 && (((256 * B - s0) & (A_RING - 1)) < n || ((s0 - 256 * B) & (A_RING - 1)) < 256);
+            if (act) { lo[B / 4] = std::min(lo[B / 4], B % 4); hi[B / 4] = std::max(hi[B / 4], B % 4); }
+        }
+        for (int sl = 0; sl < 2; sl++)
+            if (hi[sl] >= 0) { b0[sl] = lo[sl]; nbk[sl] = hi[sl] - lo[sl] + 1; }
+    }
     for (int c = 0; c < NCH; c++) {
         const int g = c / 2, sl = c % 2;
         uint8_t* ch = s.a_wt.data() + ((size_t)layer * NCH + c) * A_CU * UNIT;
         int32_t* h = (int32_t*)ch;
-        h[0] = OP_ATTN; h[1] = 4; h[2] = sl * 1024; h[3] = (a - 1) & (A_RING - 1);
+        h[0] = OP_ATTN; h[1] = nbk[sl]; h[2] = sl * 1024 + 256 * b0[sl]; h[3] = (a - 1) & (A_RING - 1);
         for (int t = 0; t < 8; t++) h[4 + t] = L[t];
         uint16_t* xq = (uint16_t*)(ch + X_OFF);
         for (int hl = 0; hl < 4; hl++)
@@ -274,7 +289,12 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
     for (int c = 0; c < NCH; c++) {
         const int col = c % 8, r = c / 8;
         seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * yc)}, {1, 1, 1, (uint32_t)yc}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(((size_t)layer * NCH + c) * A_CU * UNIT)}, {1, 1, 1, (uint32_t)(A_CU * UNIT)}, {0, 0, 0, 1});
+        const size_t cb = ((size_t)layer * NCH + c) * A_CU * UNIT;
+        const int sl = c % 2, bb = b0[sl], nb = nbk[sl];
+        // header + Q, the first pass's K units of the blocks, then per block its K and V^T units
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(8 + 3 * r), chn(r), {0, 0, 0, (uint32_t)cb}, {1, 1, 1, (uint32_t)(A_HDRU * UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(9 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 8 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(8 * nb * UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(10 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 32 + 16 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(16 * nb * UNIT)}, {0, 0, 0, 1});
     }
     for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
     seq->cmds2seq();

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -126,6 +127,59 @@ static int check(int argc, char** argv) {
     return bad ? 1 : 0;
 }
 
+/// long: the NPU drafter against the host drafter (same random taps) at growing contexts, blocks of the ring partly or fully
+/// in use and wrapped; a synthetic lm_head (random 64-dim map)
+static int long_ctx(int argc, char** argv) {
+    const std::string pkg = argv[2];
+    const int V = dflash2::VOCAB, D = dflash2::D, NT = dflash2::NTAP;
+    dflash2::drafter h, n;
+    h.load(pkg);
+    n.load(pkg);
+    auto npu = attach_npu(n);
+    if (!npu) { std::fprintf(stderr, "long: set DFLASH2_NPU\n"); return 2; }
+    std::mt19937_64 rng(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> taps((size_t)3300 * NT * D), emb(D), mask(D);
+    // real taps / embeddings (scripts/g3_export.py), tiled to the length (synthetic noise blows the host drafter up)
+    const std::string wd = argc > 3 ? argv[3] : "work/g3";
+    const auto rt = read_bin<float>(wd + "/code0.taps.f32"), re = read_bin<float>(wd + "/code0.emb.f32"), rm = read_bin<float>(wd + "/mask_emb.f32");
+    const size_t R0 = rt.size() / ((size_t)NT * D);
+    for (size_t i = 0; i < (size_t)3300; i++) std::memcpy(&taps[i * NT * D], &rt[(i % R0) * NT * D], (size_t)NT * D * 4);
+    std::memcpy(emb.data(), &re[(size_t)(100 % (re.size() / D)) * D], D * 4);
+    std::memcpy(mask.data(), rm.data(), D * 4);
+    const int R = 64;
+    std::vector<float> W((size_t)R * D), B((size_t)V * R);
+    for (auto& v : W) v = nd(rng) / std::sqrt((float)D);
+    for (auto& v : B) v = nd(rng);
+    auto lmf = [&](const float* hn, int T, float* out) {
+        std::vector<float> pj((size_t)T * R);
+        for (int t = 0; t < T; t++)
+            for (int j = 0; j < R; j++) { float a = 0; for (int k = 0; k < D; k++) a += hn[(size_t)t * D + k] * W[(size_t)j * D + k]; pj[(size_t)t * R + j] = a; }
+#pragma omp parallel for schedule(static)
+        for (int c = 0; c < V; c++)
+            for (int t = 0; t < T; t++) { float a = 0; for (int j = 0; j < R; j++) a += pj[(size_t)t * R + j] * B[(size_t)c * R + j]; out[(size_t)t * V + c] = a; }
+    };
+    int bad = 0;
+    const int steps[] = {40, 300, 700, 1030, 1100, 1500, 2040, 2060, 2600, 3200};
+    for (int a : steps) {
+        if (a > 3290) break;
+        const int have = h.context_length();
+        h.extend(have, a - have, taps.data() + (size_t)have * NT * D);
+        n.extend(have, a - have, taps.data() + (size_t)have * NT * D);
+        int gh[7], gn[7];
+        h.draft(a, 17, emb.data(), mask.data(), lmf, gh);
+        n.draft(a, 17, emb.data(), mask.data(), lmf, gn);
+        double md = 0, mr = 0;
+        for (size_t i = 0; i < (size_t)8 * D; i++) { md = std::max(md, (double)std::fabs(h.last_hidden()[i] - n.last_hidden()[i])); mr = std::max(mr, (double)std::fabs(h.last_hidden()[i])); }
+        std::printf("  hn[0] host %g npu %g; hn[D+5] host %g npu %g\n", h.last_hidden()[0], n.last_hidden()[0], h.last_hidden()[D + 5], n.last_hidden()[D + 5]);
+        int same = 0;
+        for (int i = 0; i < 7; i++) same += gh[i] == gn[i];
+        std::printf("a=%d: hn max|diff| %.3g (max|ref| %.3g), drafted ids equal %d/7, attn %.2f ms\n", a, md, mr, same, n.last_phases().attn * 1e3);
+        bad += md > 0.05 * mr;
+    }
+    return bad ? 1 : 0;
+}
+
 static int spec(int argc, char** argv) {
     const std::string model_path = argv[2], pkg = argv[3];
     const int P = std::atoi(argv[5]);
@@ -147,6 +201,25 @@ static int spec(int argc, char** argv) {
     dr.load(pkg);
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
+    if (npu && std::getenv("DFLASH2_BENCH")) {   // per-run latency of single matrices, back to back (min / median of 100)
+        std::vector<float> X((size_t)8 * 6912, 0.5f), Y((size_t)8 * 13824);
+        const char* nm[6] = {"qkv", "o", "gu", "down", "adyn", "mdyn"};
+        for (int c = 0; c < 6; c++) {
+            std::vector<double> ts;
+            const int K = npu->stats(c).K;
+            (void)K;
+            const double gap = std::getenv("DFLASH2_GAP_US") ? std::atof(std::getenv("DFLASH2_GAP_US")) : 0.0;
+            for (int i = 0; i < 100; i++) {
+                if (gap > 0) { const auto tg = clk::now(); while (since(tg) * 1e6 < gap) {} }   // host work between the runs
+                const auto t0 = clk::now();
+                npu->run(c, X.data(), 8, Y.data(), 13824);
+                ts.push_back(since(t0) * 1e3);
+            }
+            std::sort(ts.begin(), ts.end());
+            const auto st = npu->stats(c);
+            std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run)\n", nm[c], ts[0], ts[50], st.bytes / st.runs / 1e6);
+        }
+    }
     tap_sink taps;
     taps.resize(2048);
     m.set_tap_sink(&taps);
@@ -182,8 +255,11 @@ static int spec(int argc, char** argv) {
     std::unique_ptr<dflash2::npu_lm_head8> lmh;
     if (const char* x = std::getenv("DFLASH2_LMH"); x && x[0]) {
         t = clk::now();
-        lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), x, m.w().lm_head);
-        std::printf("target lm_head on the NPU, 8 rows per pass (%s), set up %.2f s\n", x, since(t));
+        // DFLASH2_SWITCHES=<inkling2_verify.switches>: lm_head8 as a warm-switch guest of the DFLASH2_NPU context (x = that xclbin)
+        const char* sw = std::getenv("DFLASH2_SWITCHES");
+        if (sw && sw[0]) lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), std::getenv("DFLASH2_NPU"), sw, m.w().lm_head);
+        else lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), x, m.w().lm_head);
+        std::printf("target lm_head on the NPU, 8 rows per pass (%s%s), set up %.2f s\n", sw && sw[0] ? "warm-switch guest, " : "", x, since(t));
     }
     auto lmf = [&](const float* hn, int T, float* out) {
         if (lmh) lmh->run(hn, T, out, VOCAB);
@@ -300,6 +376,7 @@ static int spec(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc >= 5 && !std::strcmp(argv[1], "check")) return check(argc, argv);
+    if (argc >= 3 && !std::strcmp(argv[1], "long")) return long_ctx(argc, argv);
     if (argc >= 6 && !std::strcmp(argv[1], "spec")) return spec(argc, argv);
     std::fprintf(stderr, "usage: %s check DFLASH_PKG WORK_DIR NAME | spec MODEL_Q4NX DFLASH_PKG STREAM_IDS P [--new N] [--depth D]\n", argv[0]);
     return 2;

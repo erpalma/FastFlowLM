@@ -34,13 +34,24 @@ build_one() {
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one dec Inkling2/decode_layer decode_aie.py "--alloc-scheme=basic-sequential"
-build_one lmh Inkling2/lm_head      lm_head_aie.py "" INKLING2
+# VERIFY=1: the 8-row verify batch: Inkling2/verify_layer (as `dec`) and Inkling2/lm_head8 (as `lmh`) -> inkling2_verify.switches
+if [ "${VERIFY:-0}" = 1 ]; then
+    build_one dec Inkling2/verify_layer verify_aie.py "--alloc-scheme=basic-sequential"
+    build_one lmh Inkling2/lm_head8     lm_head_aie.py "" INKLING2
+else
+    build_one dec Inkling2/decode_layer decode_aie.py "--alloc-scheme=basic-sequential"
+    build_one lmh Inkling2/lm_head      lm_head_aie.py "" INKLING2
+fi
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" dec="$WORK/dec" lmh="$WORK/lmh"
 
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/../switches/switch_files.cpp" -o "$WORK/switch_files"
 "$WORK/switch_files" --package "$WORK/pkg" --out "$WORK" --apps dec,lmh
-mv "$WORK/inkling2.switches" "$OUT/inkling2_decode.switches"
-cp "$WORK/dec/dec.xclbin" "$OUT/decode.xclbin"
+if [ "${VERIFY:-0}" = 1 ]; then
+    mv "$WORK/inkling2.switches" "$OUT/inkling2_verify.switches"
+    cp "$WORK/dec/dec.xclbin" "$OUT/verify.xclbin"
+else
+    mv "$WORK/inkling2.switches" "$OUT/inkling2_decode.switches"
+    cp "$WORK/dec/dec.xclbin" "$OUT/decode.xclbin"
+fi
 ls -l "$OUT"

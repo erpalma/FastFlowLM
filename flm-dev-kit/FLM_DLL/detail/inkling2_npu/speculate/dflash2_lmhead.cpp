@@ -70,9 +70,19 @@ struct npu_lm_head8::impl {
     npu_app app;
     buffer<uint8_t> wb, xb;
     buffer<uint16_t> y;
+    inkling2_launch ll;
+    bool guest = false;
     double secs = 0, dev = 0;
     long long nruns = 0;
 };
+
+npu_lm_head8::npu_lm_head8(npu_xclbin_manager* npu, const std::string& xclbin, const std::string& switches, const inkling2_host::qmat& q)
+    : npu_lm_head8(npu, xclbin, q) {
+    impl& s = *p_;
+    s.ll.names = {"cold_dec", "dec_then_lmh", "lmh_then_dec"};
+    s.ll.load_file(switches, s.am->get_device(), s.am->get_context(), s.am->get_kernel_name());
+    s.guest = true;
+}
 
 npu_lm_head8::npu_lm_head8(npu_xclbin_manager* npu, const std::string& xclbin, const inkling2_host::qmat& q) : p_(new impl) {
     impl& s = *p_;
@@ -160,8 +170,25 @@ void npu_lm_head8::run(const float* hn, int T, float* logits, size_t ld) {
     s.xb.sync_to_device();
     const auto t1 = std::chrono::steady_clock::now();
     xrt::run run = s.app.create_run(s.y, s.wb, s.xb);
+    if (s.guest) {
+        xrt::runlist rl = s.am->create_runlist();
+        rl.add(s.ll.make_run("cold_dec"));
+        rl.add(s.ll.make_run("dec_then_lmh"));
+        rl.add(run);
+        rl.add(s.ll.make_run("lmh_then_dec"));
+        rl.execute();
+        std::cv_status cs = std::cv_status::timeout;
+        try { cs = rl.wait(std::chrono::milliseconds(5000)); } catch (const std::exception& e) { std::fprintf(stderr, "dflash2 lm_head8: window: %s\n", e.what()); }
+        if (cs != std::cv_status::no_timeout) {
+            if (FILE* f = std::getenv("INKLING2_SUSPECT_FILE") ? std::fopen(std::getenv("INKLING2_SUSPECT_FILE"), "w") : nullptr) { std::fprintf(f, "dflash2 lm_head8 window did not complete\n"); std::fclose(f); }
+            std::fprintf(stderr, "dflash2 lm_head8: WINDOW DID NOT COMPLETE: holding the context 90 s\n");
+            std::this_thread::sleep_for(std::chrono::seconds(90));
+            throw std::runtime_error("dflash2 lm_head8: window did not complete");
+        }
+    } else {
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 lm_head8: run did not complete");
+    }
     s.y.sync_from_device();
     const auto t2 = std::chrono::steady_clock::now();
     const uint16_t* y = s.y.data();
