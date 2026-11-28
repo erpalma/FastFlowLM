@@ -99,6 +99,11 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_vision::tower> vision;
     bool vision_npu_tried = false;
 
+    // speculation: the drafter's taps, and the convolution states before each token of the last verify
+    inkling2_host::tap_sink taps;
+    std::vector<float> verify_conv;   // [VERIFY_ROWS + 1][conv_floats]: state before token i; [VERIFY_ROWS] = after all
+    int verify_base = -1;             // position before that verify (-1: none to roll back)
+
     std::unique_ptr<hybrid_engine_state> legacy_checkpoint;
     compute_thread compute;   // runs model.run(); see compute_thread
 

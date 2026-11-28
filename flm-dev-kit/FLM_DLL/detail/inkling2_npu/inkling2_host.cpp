@@ -543,6 +543,7 @@ struct model::state {
     size_t row(int slot, int p) const { return (size_t)(is_global(slot_layer(slot)) ? p : p % SWA_RING) * KVD; }
     float* conv_state(int slot) { return conv.data() + (size_t)slot * (NCONV - 1) * CONV_CH; }
     mm_offload* offload = nullptr;   // the prompt matmuls elsewhere (not owned)
+    tap_sink* taps = nullptr;        // the drafter's taps (not owned)
 };
 
 // =============================================================================
@@ -1472,6 +1473,11 @@ void model::reset() {
 
 void model::set_position(int pos) { s_->pos = pos; }
 
+size_t model::conv_floats() const { return s_->conv.size(); }
+void model::save_conv(float* dst) const { memcpy(dst, s_->conv.data(), s_->conv.size() * sizeof(float)); }
+void model::load_conv(const float* src) { memcpy(s_->conv.data(), src, s_->conv.size() * sizeof(float)); }
+void model::set_tap_sink(tap_sink* t) { s_->taps = t; }
+
 size_t model::fixed_bytes() {
     return (size_t)NSLOT * (NCONV - 1) * CONV_CH * sizeof(float) + (size_t)(NSLOT - NGLOBAL) * (SWA - 1) * 2 * KVD * sizeof(u16);
 }
@@ -1611,8 +1617,18 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
         for (int c = 0; c < D; c++) dst[c] = bf2f(src[c]);
     }
 
+    // the drafter's taps: the state a layer VISIT reads (visit v of the 48 layer applications)
+    tap_sink* taps = s.taps && s.taps->on() ? s.taps : nullptr;
+    if (taps) taps->begin(p0);
+    auto tap = [&](int ti, const act& x) {
+        for (int t = 0; t < T; t++) memcpy(taps->row(p0 + t) + (size_t)ti * D, x->data() + (size_t)t * D, D * sizeof(float));
+    };
+
     std::vector<act> blocks;
-    for (int il = 0; il < CORE0; il++) cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
+    for (int il = 0; il < CORE0; il++) {
+        if (taps && il == TAP_VISIT[0]) tap(0, cur);
+        cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
+    }
 
     // every pass starts from the prelude output; passes 2.. get messages from the previous pass's
     // core blocks (after its first) and its output
@@ -1635,6 +1651,11 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
             if (pass > 0) msgs = next_msgs ? next_msgs : mix(bank, bank_out, L.msg_query, 4, T);
             next_msgs = nullptr;
             prof_lap(tp, P_X_MSGMIX);
+            if (taps) {
+                const int visit = CORE0 + pass * (CORE1 - CORE0) + (ip - CORE0);
+                for (int ti = 1; ti < NTAP - 1; ti++)
+                    if (visit == TAP_VISIT[ti]) tap(ti, cur);
+            }
             if (pass > 0 && ip + 1 < CORE1 && s.offload)
                 s.offload->idle = [&, ip] { next_msgs = mix(bank, bank_out, w.layer[ip + 1].msg_query, 4, T); };
             cur = layer(L, ip, ip, layer_slot(ip, pass), s, p0, T, cur, blocks, msgs ? msgs->data() : nullptr);
@@ -1643,6 +1664,16 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     }
     for (int il = CORE1; il < NL; il++) cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
     s.pos += T;
+    if (taps) {
+        // visit 48: the final mix and norm of every position
+        act xa = mix(blocks, cur, w.final_query, 1, T);
+        for (int t = 0; t < T; t++) {
+            float* r = xa->data() + (size_t)t * D;
+            rms_norm(r, r, w.norm, D);
+            memcpy(taps->row(p0 + t) + (size_t)(NTAP - 1) * D, r, D * sizeof(float));
+        }
+        taps->end(s.pos);
+    }
 
     if (!logits) return;
     auto tp = std::chrono::steady_clock::now();

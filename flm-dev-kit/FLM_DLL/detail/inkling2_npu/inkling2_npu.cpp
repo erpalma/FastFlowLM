@@ -308,8 +308,53 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
     this->clear_context();
 }
 
+void inkling2_npu::enable_taps(int window) {
+    Impl* d = this->_impl;
+    d->taps.resize(std::max(0, window));
+    d->model.set_tap_sink(window > 0 ? &d->taps : nullptr);
+}
+
+void inkling2_npu::verify(const int* ids, float* logits) {
+    Impl* d = this->_impl;
+    d->compute.call([d, ids, logits] {
+        // the host model runs the block (the fused decode keeps no per-layer states to tap or to snapshot)
+        d->sync_host();
+        const size_t cf = d->model.conv_floats();
+        d->verify_conv.resize(cf * (VERIFY_ROWS + 1));
+        d->verify_base = d->model.position();
+        for (int i = 0; i < VERIFY_ROWS; i++) {
+            d->model.save_conv(d->verify_conv.data() + cf * i);
+            d->model.run(ids + i, 1, logits + (size_t)i * VOCAB_PAD);
+            for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)i * VOCAB_PAD + c] = -1e30f;
+        }
+        d->model.save_conv(d->verify_conv.data() + cf * VERIFY_ROWS);
+    });
+}
+
+void inkling2_npu::rollback(int keep) {
+    Impl* d = this->_impl;
+    if (d->verify_base < 0) throw std::runtime_error("inkling2: rollback without a verify");
+    keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
+    d->compute.call([d, keep] {
+        d->sync_host();
+        d->model.load_conv(d->verify_conv.data() + d->model.conv_floats() * keep);
+        d->model.set_position(d->verify_base + keep);
+        d->taps.truncate(d->verify_base + keep);
+        d->verify_base = -1;
+    });
+}
+
+bool inkling2_npu::read_taps(int pos, int n, float* dst) {
+    Impl* d = this->_impl;
+    if (!d->taps.has(pos, n)) return false;
+    for (int i = 0; i < n; i++)
+        std::memcpy(dst + (size_t)i * NUM_TAPS * TAP_DIM, d->taps.row(pos + i), sizeof(float) * NUM_TAPS * TAP_DIM);
+    return true;
+}
+
 buffer<bf16> inkling2_npu::forward(int ids) {
     Impl* d = this->_impl;
+    d->verify_base = -1;
     d->compute.call([d, ids] {
 #if !defined(FLM_USE_HRX)
         if (d->fused) d->decode_npu(ids);
@@ -335,6 +380,7 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
     Impl* d = this->_impl;
     // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
     inkling2_array_lock array(d->prefill && d->prefill->switched());
+    d->verify_base = -1;
     d->compute.call([d, &ids, images] {
         d->sync_host();
         if (!images) {

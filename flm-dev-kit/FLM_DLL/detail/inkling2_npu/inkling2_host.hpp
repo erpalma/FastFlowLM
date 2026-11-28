@@ -21,6 +21,7 @@
 #pragma once
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -322,6 +323,40 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
 /// \brief logits[VOCAB] = softcap(lm_head . x) of one final-normed token
 void lm_head(const weights& w, const float* x, float* logits);
 
+/// \brief the DFlash2 drafter's taps: hidden states at layer VISITS 5, 23, 41 (the input of that visit's layer, i.e. the
+///        residual stream the visit reads) and 48 (the final-normed x), counted over the 48 layer applications
+///        (layers 6-17 three times). One fp32 row [NTAP][D] per position, kept for the latest `cap` positions.
+constexpr int NTAP = 4;
+constexpr int TAP_VISIT[NTAP] = {5, 23, 41, 48};
+
+class tap_sink {
+public:
+    /// \brief keep the taps of the latest `cap` positions (0: off)
+    void resize(int cap) {
+        this->cap = cap;
+        this->rows.assign((size_t)cap * NTAP * D, 0.0f);
+        this->lo = this->hi = 0;
+    }
+    bool on() const { return this->cap > 0; }
+    /// \brief taps of position p ([NTAP][D]), valid iff lo <= p < hi
+    float* row(int p) { return this->rows.data() + (size_t)(p % this->cap) * NTAP * D; }
+    bool has(int p, int n = 1) const { return this->cap > 0 && p >= this->lo && p + n <= this->hi; }
+    /// \brief a step starts at position p0: the rows before it that are kept stay valid only if contiguous
+    void begin(int p0) {
+        if (p0 > this->hi || p0 < this->lo) this->lo = p0;   // a gap (tokens run elsewhere) or a jump back past the oldest
+        this->hi = p0;
+    }
+    /// \brief the step ended at position p1
+    void end(int p1) {
+        this->hi = p1;
+        this->lo = std::max(this->lo, p1 - this->cap);
+    }
+    /// \brief positions >= p are no longer valid (rollback)
+    void truncate(int p) { if (this->hi > p) this->hi = std::max(p, this->lo); }
+    int cap = 0, lo = 0, hi = 0;
+    std::vector<float> rows;
+};
+
 /// \brief the whole model on the host, one sequence
 class model {
 public:
@@ -365,6 +400,16 @@ public:
     /// \brief the convolution state of one cache slot: [NCONV - 1][CONV_CH], oldest first
     void slot_conv(int slot, float* dst) const;
     void set_slot_conv(int slot, const float* src);
+
+    /// \brief the convolution states of every slot ([NSLOT][NCONV - 1][CONV_CH] floats), for rolling back a few tokens
+    ///        (the K/V rows are positional: moving the position back is enough for them)
+    size_t conv_floats() const;
+    void save_conv(float* dst) const;
+    void load_conv(const float* src);
+
+    /// \brief record the drafter's taps of every position run from now on (not owned; null / off: no taps). Every step
+    ///        (prompt chunk or one token) writes its rows; see tap_sink
+    void set_tap_sink(tap_sink* t);
 
     /// \brief run n tokens (any n; split into steps of at most CHUNK)
     /// \param logits if not null, [VOCAB] logits of the last token

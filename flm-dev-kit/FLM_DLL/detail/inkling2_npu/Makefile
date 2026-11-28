@@ -113,6 +113,9 @@ harness: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_host_run tools/inkling2_host_run.cpp inkling2_host.cpp
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_spec_run tools/inkling2_spec_run.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
 # tools/inkling2_fused_probe.cpp: NPU decode (inkling2_fused) step by step against the host decode trace
 fprobe: all

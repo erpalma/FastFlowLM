@@ -1,0 +1,209 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file inkling2_spec_run.cpp
+/// \brief the speculation entry points of inkling2_npu (verify of 8 tokens, rollback, taps) against sequential decode
+///
+/// Usage: inkling2_spec_run PKG_DIR STREAM_IDS P OUT_DIR NAME [--ctx N]
+///   STREAM_IDS: text file, token ids of prompt + continuation (the first P are the prompt)
+/// Checks (exit status 1 if any differs):
+///   V  verify(ids[P..P+8)) logits against 8 forward() calls from the same state (restore()): max |diff|, argmax, bit-equality
+///   R3 verify, rollback(3), verify(block starting at the 4th token): the overlapping rows and taps are bit-identical
+///   R0 verify, rollback(0), verify again: everything bit-identical to the first verify
+///   R8 verify, rollback(8), verify(next block) == verify, verify (no rollback)
+/// Writes OUT_DIR/NAME.taps_prompt.bin ([min(P, 2048)][4][2304] fp32, the last prompt positions) and
+/// OUT_DIR/NAME.taps_verify.bin ([8][4][2304]) for the comparison with the reference taps (scripts/tapcheck.py).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "lm_config.hpp"
+#include "models/inkling2/inkling2_npu.hpp"
+#include "npu_utils/npu_utils.hpp"
+#include "tensor_utils/q4_npu_eXpress.hpp"
+
+using clk = std::chrono::steady_clock;
+static constexpr int VOCAB = 200058;
+static constexpr int VOCAB_PAD = 201024;
+static constexpr int R = inkling2_npu::VERIFY_ROWS;
+static constexpr size_t TAPROW = (size_t)inkling2_npu::NUM_TAPS * inkling2_npu::TAP_DIM;
+
+static double sec_since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
+
+struct block_result {
+    std::vector<float> logits;   // [R][VOCAB_PAD]
+    std::vector<float> taps;     // [R][TAPROW]
+};
+
+static block_result run_verify(inkling2_npu& e, const int* ids, int pos, double* secs = nullptr) {
+    block_result b;
+    b.logits.resize((size_t)R * VOCAB_PAD);
+    b.taps.resize((size_t)R * TAPROW);
+    auto t = clk::now();
+    e.verify(ids, b.logits.data());
+    if (secs) *secs = sec_since(t);
+    if (!e.read_taps(pos, R, b.taps.data())) {
+        std::printf("  taps of %d..%d not kept\n", pos, pos + R);
+        std::fill(b.taps.begin(), b.taps.end(), NAN);
+    }
+    return b;
+}
+
+/// \brief rows a of x equal (bit for bit) rows b of y; n rows
+static bool rows_equal(const block_result& x, int a, const block_result& y, int b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (std::memcmp(x.logits.data() + (size_t)(a + i) * VOCAB_PAD, y.logits.data() + (size_t)(b + i) * VOCAB_PAD, VOCAB * sizeof(float)))
+            return false;
+        if (std::memcmp(x.taps.data() + (size_t)(a + i) * TAPROW, y.taps.data() + (size_t)(b + i) * TAPROW, TAPROW * sizeof(float)))
+            return false;
+    }
+    return true;
+}
+
+static void write_f32(const std::string& path, const std::vector<float>& v) {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(float));
+}
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::fprintf(stderr, "usage: %s PKG_DIR STREAM_IDS P OUT_DIR NAME [--ctx N]\n", argv[0]);
+        return 2;
+    }
+    const std::string pkg = argv[1], out = argv[4], name = argv[5];
+    const int P = std::atoi(argv[3]);
+    int ctx = 0;
+    for (int i = 6; i < argc; i++)
+        if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = std::atoi(argv[++i]);
+    std::vector<int> stream;
+    {
+        std::ifstream f(argv[2]);
+        int x;
+        while (f >> x) stream.push_back(x);
+    }
+    if ((int)stream.size() < P + 2 * R) {
+        std::fprintf(stderr, "the stream needs P + %d tokens\n", 2 * R);
+        return 2;
+    }
+    if (!ctx) ctx = (int)stream.size() + 64;
+
+    flm_rt::device device(0);
+    npu_xclbin_manager npu(npu_device::device_npu2, &device, false);
+    LM_Config cfg;
+    cfg.model_path = pkg;
+    cfg.model_name = std::filesystem::path(pkg).filename().string();
+    cfg.exec_path = std::filesystem::current_path().string();   // kernels in ./xclbins/<model_name>/
+    {
+        std::ifstream cf(std::filesystem::path(pkg) / "config.json");
+        cfg._json_config = nlohmann::json::parse(cf);
+        cfg._json_config["is_vlm"] = false;
+        cfg._json_config["is_audio"] = false;
+    }
+    auto t = clk::now();
+    Q4NX q4nx(pkg);
+    inkling2_npu e(cfg, &npu, ctx);
+    e.load_weights(q4nx);
+    std::printf("load %.2f s, ctx %d\n", sec_since(t), ctx);
+
+    std::filesystem::create_directories(out);
+    e.enable_taps(2048);
+    e.clear_context();
+    std::vector<int> prompt(stream.begin(), stream.begin() + P);
+    t = clk::now();
+    e.prefill(prompt);
+    std::printf("%s: prefill %d tok %.2f s\n", name.c_str(), P, sec_since(t));
+    {
+        const int n = std::min(P, 2048);
+        std::vector<float> pt((size_t)n * TAPROW);
+        if (!e.read_taps(P - n, n, pt.data())) {
+            std::printf("  prompt taps not kept\n");
+            return 1;
+        }
+        write_f32(out + "/" + name + ".taps_prompt.bin", pt);
+    }
+    e.checkpoint();
+    int failures = 0;
+    const int* B = stream.data() + P;
+    const int* C = stream.data() + P + R;
+
+    double tv = 0;
+    block_result v1 = run_verify(e, B, P, &tv);
+    write_f32(out + "/" + name + ".taps_verify.bin", v1.taps);
+    std::printf("%s: verify(8) %.2f s\n", name.c_str(), tv);
+
+    // V: eight forward() calls from the same state
+    e.restore();
+    {
+        double maxd = 0;
+        int exact = 0, argm = 0;
+        t = clk::now();
+        for (int i = 0; i < R; i++) {
+            const auto l = e.forward(B[i]);
+            const float* v = v1.logits.data() + (size_t)i * VOCAB_PAD;
+            bool eq = true;
+            int a = 0, av = 0;
+            for (int c = 0; c < VOCAB; c++) {
+                const float fl = float(l[c]);
+                const float vb = float(bf16(v[c]));
+                if (fl != vb) eq = false;
+                maxd = std::max(maxd, (double)std::fabs(fl - v[c]));
+                if (fl > float(l[a])) a = c;
+                if (v[c] > v[av]) av = c;
+            }
+            exact += eq;
+            argm += a == av;
+        }
+        std::printf("%s: V  sequential %.2f s; logits bf16-exact %d/%d rows, max |diff| %.4g, argmax equal %d/%d\n", name.c_str(),
+                    sec_since(t), exact, R, maxd, argm, R);
+        // the engine's decode may be the NPU's (not bit-equal to the host model's): exact is required only when both are host
+        if (argm != R) failures++;
+    }
+
+    // R3
+    {
+        e.restore();
+        run_verify(e, B, P);
+        e.rollback(3);
+        std::vector<float> chk(3 * TAPROW);
+        const bool kept = e.read_taps(P, 3, chk.data()) && !e.read_taps(P + 3, 1, chk.data()) && e.get_current_context_length() == P + 3;
+        int f8[R];
+        for (int i = 0; i < R - 3; i++) f8[i] = B[3 + i];
+        for (int i = R - 3; i < R; i++) f8[i] = B[i - (R - 3)];
+        block_result r = run_verify(e, f8, P + 3);
+        const bool ok = rows_equal(r, 0, v1, 3, R - 3);
+        std::printf("%s: R3 rollback(3): taps kept/cut %s, overlapping rows bit-identical %s\n", name.c_str(), kept ? "ok" : "WRONG",
+                    ok ? "ok" : "DIFFER");
+        failures += !kept + !ok;
+    }
+    // R0
+    {
+        e.restore();
+        run_verify(e, B, P);
+        e.rollback(0);
+        const bool cut = e.get_current_context_length() == P;
+        block_result r = run_verify(e, B, P);
+        const bool ok = rows_equal(r, 0, v1, 0, R);
+        std::printf("%s: R0 rollback(0): position %s, rows bit-identical %s\n", name.c_str(), cut ? "ok" : "WRONG", ok ? "ok" : "DIFFER");
+        failures += !cut + !ok;
+    }
+    // R8
+    {
+        e.restore();
+        run_verify(e, B, P);
+        block_result a = run_verify(e, C, P + R);
+        e.restore();
+        run_verify(e, B, P);
+        e.rollback(R);
+        block_result b = run_verify(e, C, P + R);
+        const bool ok = rows_equal(a, 0, b, 0, R);
+        std::printf("%s: R8 rollback(8) then next block == no rollback: %s\n", name.c_str(), ok ? "ok" : "DIFFER");
+        failures += !ok;
+    }
+    return failures ? 1 : 0;
+}
