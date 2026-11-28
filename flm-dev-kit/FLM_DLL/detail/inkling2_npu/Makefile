@@ -123,6 +123,12 @@ fprobe: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
+# tools/inkling2_lmh8_window.cpp: the 8-token lm_head as a guest of the verify overlay (warm switches), synthetic weights
+lmh8win: all
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2lmh8win tools/inkling2_lmh8_window.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
 # tools/inkling2_lm_head_probe.cpp: the NPU lm_head vs the host's on real weights
 lmprobe: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2lmprobe tools/inkling2_lm_head_probe.cpp \
