@@ -17,12 +17,14 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "../inkling2_host.hpp"
 #include "nlohmann/json.hpp"
 #include "speculate/dflash2_draft.hpp"
+#include "speculate/dflash2_matmul.hpp"
 
 using namespace inkling2_host;
 using clk = std::chrono::steady_clock;
@@ -38,6 +40,17 @@ static std::vector<T> read_bin(const std::string& path) {
     return v;
 }
 
+/// DFLASH2_NPU=<verify.xclbin>: the drafter's matrix products on the NPU
+static std::unique_ptr<dflash2::npu_matmul> attach_npu(dflash2::drafter& dr) {
+    const char* x = std::getenv("DFLASH2_NPU");
+    if (!x || !x[0]) return nullptr;
+    auto t = clk::now();
+    auto mm = std::make_unique<dflash2::npu_matmul>(new npu_xclbin_manager(npu_device::device_npu2, new xrt::device(0), false), x);
+    dr.set_backend(mm.get());
+    std::printf("drafter matrix products on the NPU (%s), set up %.2f s\n", x, since(t));
+    return mm;
+}
+
 static int argmax(const float* l, int n) {
     int a = 0;
     for (int i = 1; i < n; i++) if (l[i] > l[a]) a = i;
@@ -49,6 +62,7 @@ static int check(int argc, char** argv) {
     dflash2::drafter dr;
     auto t = clk::now();
     dr.load(pkg);
+    auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
     const auto taps = read_bin<float>(dir + "/" + name + ".taps.f32");
     const auto emb = read_bin<float>(dir + "/" + name + ".emb.f32");
@@ -90,6 +104,10 @@ static int check(int argc, char** argv) {
         }
         const bool ok = got == want;
         bad += !ok;
+        {
+            const auto& ph = dr.last_phases();
+            std::printf("  phases: mm %.1f dyn %.1f attn %.1f elem %.1f sel %.1f lm %.1f ms\n", ph.mm * 1e3, ph.dyn * 1e3, ph.attn * 1e3, ph.elem * 1e3, ph.sel * 1e3, ph.lm * 1e3);
+        }
         std::printf("anchor %d: draft %.2f s, path %s, hn max |diff| %.3g (max |ref| %.3g)\n", a, sec, ok ? "equal" : "DIFFERENT", maxd, maxr);
         if (!ok) {
             for (int i = 0; i < 7; i++) std::printf("  %d: got %d want %d\n", i, got[i], want[i]);
@@ -117,6 +135,7 @@ static int spec(int argc, char** argv) {
     m.set_max_length(P + n_new + 64);
     dflash2::drafter dr;
     dr.load(pkg);
+    auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
     tap_sink taps;
     taps.resize(2048);

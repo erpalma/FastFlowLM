@@ -11,25 +11,22 @@
 #include <string>
 #include <vector>
 
+#include "dflash2_draft.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 namespace dflash2 {
 
-class npu_matmul {
+class npu_matmul : public matmul_backend {
 public:
-    /// \brief a block of rows of a package matrix (uint8 [N][K/8][9], bfp16ebs8)
-    struct part {
-        const uint8_t* data;
-        int N;
-    };
+    using part = mm_part;
     npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin);
     ~npu_matmul();
     /// \brief a matrix of the parts' rows one after the other (all K columns); returns its id. Before commit()
-    int add(const std::vector<part>& parts, int K);
+    int add(const std::vector<part>& parts, int K) override;
     /// \brief lay the weights out for the cores and upload them; after the last add()
-    void commit();
+    void commit() override;
     /// \brief Y[t][0 .. N) = W X[t] (X [T][K] fp32, T <= 8), one run. Y rows are ldy apart
-    void run(int id, const float* X, int T, float* Y, int ldy);
+    void run(int id, const float* X, int T, float* Y, int ldy) override;
     /// \brief runs, wall seconds in them (all of run()), and the bytes of weights streamed
     double seconds() const;
     long long runs() const;

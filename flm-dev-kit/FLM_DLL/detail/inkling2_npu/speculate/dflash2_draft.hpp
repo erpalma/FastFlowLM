@@ -20,6 +20,22 @@ namespace dflash2 {
 constexpr int D = 2304, NTAP = 4, BLOCK = 8, NDRAFT = BLOCK - 1;
 constexpr int VOCAB = 200058;   // real vocabulary (the selector's codebooks have 201024 rows)
 
+/// \brief a block of rows of a package matrix (uint8 [N][K/8][9], bfp16ebs8)
+struct mm_part {
+    const uint8_t* data;
+    int N;
+};
+
+/// \brief the matrix products of the drafter on another device: Y[t][0 .. N) = W X[t] for the rows of the parts one
+///        after the other, T <= 8 token rows (npu_matmul, dflash2_matmul.hpp)
+class matmul_backend {
+public:
+    virtual ~matmul_backend() = default;
+    virtual int add(const std::vector<mm_part>& parts, int K) = 0;   //!< before commit(); returns the matrix id
+    virtual void commit() = 0;
+    virtual void run(int id, const float* X, int T, float* Y, int ldy) = 0;
+};
+
 /// \brief the target's lm_head on T final-normed rows hn[T][D]: raw (no softcap) logits[T][VOCAB]
 using lm_head_fn = std::function<void(const float* hn, int T, float* logits)>;
 
@@ -32,6 +48,10 @@ public:
 
     /// \brief map PKG_DIR/dflash_weight.q4nx (or a .q4nx file path); throws on a missing or misshapen tensor
     void load(const std::string& path);
+    /// \brief the matrix products (all of the 5 layers' projections, the MLPs, fc) on `mm` from now on (after load();
+    ///        the backend outlives the drafter's use of it); nullptr: the host. extend() takes longer chunks than 16 rows
+    ///        on the host
+    void set_backend(matmul_backend* mm);
     /// \brief the context is empty again
     void reset();
     /// \brief positions whose K/V are known: [0, context_length())
@@ -45,6 +65,11 @@ public:
     ///        Greedy: out[j] is the selector's pick for the token after block position j (j = 0 .. 6)
     void draft(int pos, int anchor, const float* anchor_emb, const float* mask_emb, const lm_head_fn& lm, int* out);
 
+    /// \brief seconds of the last draft() call by phase: dyn (the convolutions' kernel projections), attn (q/k norms,
+    ///        rope, attention over the context), mm (matrix products), elem (everything else in the layers), lm (the
+    ///        target's lm_head callback), sel (the selector without it)
+    struct phases { double dyn = 0, attn = 0, mm = 0, elem = 0, lm = 0, sel = 0; };
+    const phases& last_phases() const;
     /// \brief DIAG: the last draft's final-normed rows [8][D], and the selector projection [8][256]
     const float* last_hidden() const;
 

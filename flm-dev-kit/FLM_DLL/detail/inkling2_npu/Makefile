@@ -117,7 +117,7 @@ harness: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_host_run tools/inkling2_host_run.cpp inkling2_host.cpp
-	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/dflash2_spec_run tools/dflash2_spec_run.cpp inkling2_host.cpp speculate/dflash2_draft.cpp
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/dflash2_spec_run tools/dflash2_spec_run.cpp inkling2_host.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp $(LDFLAGS)
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_spec_run tools/inkling2_spec_run.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'

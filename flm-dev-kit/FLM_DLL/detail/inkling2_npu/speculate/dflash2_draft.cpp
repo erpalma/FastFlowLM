@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <chrono>
 
 #include "../inkling2_q4nx_file.hpp"
 
@@ -96,6 +97,11 @@ struct drafter::impl {
     std::vector<float> K[NL], V[NL];
     int filled = 0;   // positions [base, filled) are known
     int base = 0;
+    drafter::phases ph;
+    matmul_backend* be = nullptr;
+    struct ids { int qkv, o, gu, down; };
+    std::vector<ids> bid;
+    int fc_id = -1, kv_id = -1;
     std::vector<float> hn;      // [8][D]
     std::vector<float> rope_cos, rope_sin;   // [HD/2] inverse frequencies
 
@@ -183,8 +189,31 @@ void drafter::load(const std::string& path) {
     s.filled = s.base = 0;
 }
 
+void drafter::set_backend(matmul_backend* mm) {
+    impl& s = *p_;
+    s.be = mm;
+    if (!mm) return;
+    s.bid.clear();
+    std::vector<mm_part> kv;
+    for (int l = 0; l < NL; l++) {
+        const layer& y = s.L[l];
+        impl::ids i;
+        i.qkv = mm->add({{y.q.data, QD}, {y.k.data, KVD}, {y.v.data, KVD}}, D);
+        i.o = mm->add({{y.o.data, D}}, QD);
+        i.gu = mm->add({{y.gate.data, FF}, {y.up.data, FF}}, D);
+        i.down = mm->add({{y.down.data, D}}, FF);
+        s.bid.push_back(i);
+        kv.push_back({y.k.data, KVD});
+        kv.push_back({y.v.data, KVD});
+    }
+    s.fc_id = mm->add({{s.fc.data, D}}, NTAP * D);
+    s.kv_id = mm->add(kv, D);
+    mm->commit();
+}
+
 void drafter::reset() { p_->filled = p_->base = 0; }
 int drafter::context_length() const { return p_->filled; }
+const drafter::phases& drafter::last_phases() const { return p_->ph; }
 const float* drafter::last_hidden() const { return p_->hn.data(); }
 
 void drafter::extend(int pos0, int n, const float* taps) {
@@ -195,6 +224,26 @@ void drafter::extend(int pos0, int n, const float* taps) {
         pos0 += n - (CAP - BLOCK);
         n = CAP - BLOCK;
         s.base = pos0;
+    }
+    if (s.be && n <= 16) {   // the NPU takes 8 rows at a time
+        std::vector<float> th((size_t)8 * D), kv((size_t)8 * NL * 2 * KVD);
+        for (int c0 = 0; c0 < n; c0 += 8) {
+            const int m = std::min(8, n - c0);
+            s.be->run(s.fc_id, taps + (size_t)c0 * NTAP * D, m, th.data(), D);
+            for (int t = 0; t < m; t++) rms(th.data() + (size_t)t * D, th.data() + (size_t)t * D, s.hidden_norm.data(), D);
+            s.be->run(s.kv_id, th.data(), m, kv.data(), NL * 2 * KVD);
+            for (int l = 0; l < NL; l++)
+                for (int t = 0; t < m; t++) {
+                    const int pos = pos0 + c0 + t;
+                    float* k = kv.data() + (size_t)t * NL * 2 * KVD + (size_t)l * 2 * KVD;
+                    for (int h = 0; h < KVH; h++) rms(k + h * HD, k + h * HD, s.L[l].k_norm.data(), HD);
+                    s.rope(k, KVH, pos);
+                    std::memcpy(&s.K[l][(size_t)(pos % CAP) * KVD], k, KVD * sizeof(float));
+                    std::memcpy(&s.V[l][(size_t)(pos % CAP) * KVD], k + KVD, KVD * sizeof(float));
+                }
+        }
+        s.filled = pos0 + n;
+        return;
     }
     const int CH = 256;
     std::vector<float> th((size_t)CH * D), kb((size_t)CH * KVD), vb((size_t)CH * KVD);
@@ -223,17 +272,29 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     impl& s = *p_;
     if (a != s.filled) throw std::runtime_error("dflash2: draft() position is not the context length");
     constexpr int T = BLOCK;
+    using clk = std::chrono::steady_clock;
+    s.ph = {};
+    auto now = [] { return clk::now(); };
+    auto add = [](double& a, clk::time_point t0) { a += std::chrono::duration<double>(clk::now() - t0).count(); };
+    const auto t_start = now();
     std::vector<float> h((size_t)T * D), x((size_t)T * D), xc((size_t)T * D), dyn((size_t)T * 576), q((size_t)T * QD),
         kn((size_t)T * KVD), vn((size_t)T * KVD), o((size_t)T * QD), y((size_t)T * D), g((size_t)T * FF), u((size_t)T * FF);
     std::memcpy(h.data(), anchor_emb, D * sizeof(float));
     for (int t = 1; t < T; t++) std::memcpy(h.data() + (size_t)t * D, mask_emb, D * sizeof(float));
-    std::vector<float> sc;
+#define TM(x) do { const auto t_ = now(); x; add(s.ph.mm, t_); } while (0)
+    std::vector<float> sc, qkv, gu;
+    if (s.be) {
+        qkv.resize((size_t)T * (QD + 2 * KVD));
+        gu.resize((size_t)T * 2 * FF);
+    }
     for (int l = 0; l < NL; l++) {
         const layer& L = s.L[l];
         // ---- attention
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
+        auto t0 = now();
         for (int t = 0; t < T; t++)
             for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.a_kp[(size_t)j * D], D);
+        add(s.ph.dyn, t0);
         // dyn row: [s 2][o 2][NG]; s = 0: input conv, 1: output conv. conv() wants [T][2 o][NG] per s
         std::vector<float> d0((size_t)T * 2 * NG), d1((size_t)T * 2 * NG);
         for (int t = 0; t < T; t++) {
@@ -241,9 +302,19 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             std::memcpy(&d1[(size_t)t * 2 * NG], &dyn[(size_t)t * 576 + 2 * NG], 2 * NG * sizeof(float));
         }
         impl::conv(x.data(), d0.data(), L.a_base.data(), T, xc.data());
-        mm(L.q, xc.data(), T, q.data(), QD);
-        mm(L.k, xc.data(), T, kn.data(), KVD);
-        mm(L.v, xc.data(), T, vn.data(), KVD);
+        if (s.be) {
+            TM(s.be->run(s.bid[l].qkv, xc.data(), T, qkv.data(), QD + 2 * KVD));
+            for (int t = 0; t < T; t++) {
+                std::memcpy(&q[(size_t)t * QD], &qkv[(size_t)t * (QD + 2 * KVD)], QD * 4);
+                std::memcpy(&kn[(size_t)t * KVD], &qkv[(size_t)t * (QD + 2 * KVD) + QD], KVD * 4);
+                std::memcpy(&vn[(size_t)t * KVD], &qkv[(size_t)t * (QD + 2 * KVD) + QD + KVD], KVD * 4);
+            }
+        } else {
+            TM(mm(L.q, xc.data(), T, q.data(), QD));
+            TM(mm(L.k, xc.data(), T, kn.data(), KVD));
+            TM(mm(L.v, xc.data(), T, vn.data(), KVD));
+        }
+        const auto t_attn = now();
         for (int t = 0; t < T; t++) {
             float* qt = &q[(size_t)t * QD];
             for (int hh = 0; hh < H; hh++) rms(qt + hh * HD, qt + hh * HD, L.q_norm.data(), HD);
@@ -282,25 +353,40 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
                 }
             }
         }
-        mm(L.o, o.data(), T, y.data(), D);
+        add(s.ph.attn, t_attn);
+        if (s.be) TM(s.be->run(s.bid[l].o, o.data(), T, y.data(), D));
+        else TM(mm(L.o, o.data(), T, y.data(), D));
         impl::conv(y.data(), d1.data(), L.a_base.data() + 2 * D, T, xc.data());
         for (size_t i = 0; i < (size_t)T * D; i++) h[i] += xc[i];
         // ---- MLP
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
+        t0 = now();
         for (int t = 0; t < T; t++)
             for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.m_kp[(size_t)j * D], D);
+        add(s.ph.dyn, t0);
         for (int t = 0; t < T; t++) {
             std::memcpy(&d0[(size_t)t * 2 * NG], &dyn[(size_t)t * 576], 2 * NG * sizeof(float));
             std::memcpy(&d1[(size_t)t * 2 * NG], &dyn[(size_t)t * 576 + 2 * NG], 2 * NG * sizeof(float));
         }
         impl::conv(x.data(), d0.data(), L.m_base.data(), T, xc.data());
-        mm(L.gate, xc.data(), T, g.data(), FF);
-        mm(L.up, xc.data(), T, u.data(), FF);
+        if (s.be) {
+            TM(s.be->run(s.bid[l].gu, xc.data(), T, gu.data(), 2 * FF));
+            for (int t = 0; t < T; t++) {
+                std::memcpy(&g[(size_t)t * FF], &gu[(size_t)t * 2 * FF], FF * 4);
+                std::memcpy(&u[(size_t)t * FF], &gu[(size_t)t * 2 * FF + FF], FF * 4);
+            }
+        } else {
+            TM(mm(L.gate, xc.data(), T, g.data(), FF));
+            TM(mm(L.up, xc.data(), T, u.data(), FF));
+        }
         for (size_t i = 0; i < (size_t)T * FF; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
-        mm(L.down, g.data(), T, y.data(), D);
+        if (s.be) TM(s.be->run(s.bid[l].down, g.data(), T, y.data(), D));
+        else TM(mm(L.down, g.data(), T, y.data(), D));
         impl::conv(y.data(), d1.data(), L.m_base.data() + 2 * D, T, xc.data());
         for (size_t i = 0; i < (size_t)T * D; i++) h[i] += xc[i];
     }
+    s.ph.elem = std::chrono::duration<double>(clk::now() - t_start).count() - s.ph.mm - s.ph.dyn - s.ph.attn;
+    const auto t_sel = now();
     for (int t = 0; t < T; t++) rms(&s.hn[(size_t)t * D], &h[(size_t)t * D], s.norm.data(), D);
 
     // ---- candidate selector: raw target logits of rows 1..7, top 16, then the predecessor x successor correction
@@ -308,7 +394,9 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     for (int t = 0; t < T; t++)
         for (int r = 0; r < RANK; r++) proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
     std::vector<float> logits((size_t)NDRAFT * VOCAB);
+    const auto t_lm = now();
     lm(&s.hn[D], NDRAFT, logits.data());
+    add(s.ph.lm, t_lm);
     int prev = anchor;
     for (int j = 1; j < T; j++) {
         const float* lg = &logits[(size_t)(j - 1) * VOCAB];
@@ -340,6 +428,8 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         prev = ids[best];
         out[j - 1] = prev;
     }
+    s.ph.sel = std::chrono::duration<double>(clk::now() - t_sel).count() - s.ph.lm;
+#undef TM
 }
 
 }  // namespace dflash2
