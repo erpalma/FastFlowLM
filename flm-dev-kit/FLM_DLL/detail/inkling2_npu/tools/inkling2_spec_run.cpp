@@ -128,6 +128,18 @@ int main(int argc, char** argv) {
         write_f32(out + "/" + name + ".taps_prompt.bin", pt);
     }
     e.checkpoint();
+    // --pf8: time the prompt-shaped path (prefill() of 8 tokens appended to the prompt, logits of the last row only)
+    for (int i = 6; i < argc; i++)
+        if (!std::strcmp(argv[i], "--pf8")) {
+            for (int rep = 0; rep < 4; rep++) {
+                if (e.restore() != P) { std::printf("restore failed\n"); return 1; }
+                std::vector<int> blk(stream.begin() + P, stream.begin() + P + R);
+                auto t2 = clk::now();
+                e.prefill(blk);
+                std::printf("%s: prefill8 rep %d %.1f ms\n", name.c_str(), rep, 1000 * sec_since(t2));
+            }
+            return 0;
+        }
     int failures = 0;
     const int* B = stream.data() + P;
     const int* C = stream.data() + P + R;
