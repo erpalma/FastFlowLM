@@ -2009,9 +2009,150 @@ static int proj8_test(int iters, int nch, int ng, int ncb, int reps) {
     return reps > 1 || worst < 5e-2 ? 0 : 1;
 }
 
+// OP_EXPERT8 rounds on the hub's union table: nu experts of NT synthetic ones, 8 per round (column e = slot e), the
+// hub drives header + weights of one round per start. run.exe moe8 [nu] [rounds] [iters]: every expert half vs fp64
+static constexpr uint32_t HUB_TK = 0x8400;
+static int moe8_test(int nu, int rounds, int iters) {
+    constexpr int OP_EXPERT8 = 10, OP_NOP = 9;
+    constexpr int NT = 24, HU = 8;   // synthetic experts; header units
+    const size_t NOPOFF = (size_t)HU * UNIT, EY = (size_t)(HU + 1) * UNIT, YR = (size_t)16 * 96 * Y_UNIT;   // floats per round
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(EY + (size_t)rounds * YR * 4);
+    buffer<uint8_t> rw = app.create_bo_buffer<uint8_t>(4096);
+    buffer<uint8_t> gu = app.create_bo_buffer<uint8_t>((size_t)NT * GU_E);
+    buffer<uint8_t> dn = app.create_bo_buffer<uint8_t>((size_t)NT * DN_E);
+    fill_q4k(gu.data(), (size_t)NT * GU_E / UNIT);
+    fill_q4k(dn.data(), (size_t)NT * DN_E / UNIT);
+    gu.sync_to_device();
+    dn.sync_to_device();
+    memset(io.data(), 0, io.size());
+    ((int*)io.data())[0] = OP_EXPERT8;
+    ((int*)(io.data() + NOPOFF))[0] = OP_NOP;
+    std::vector<std::vector<float>> xv(8, std::vector<float>(D));
+    for (int t = 0; t < 8; t++)
+        for (int k = 0; k < D; k++) {
+            const uint16_t b = f2bf((float)nrand());
+            xv[t][k] = bf2f(b);
+            memcpy(io.data() + X_OFF + (((size_t)(k / 64)) * 8 * 64 + (size_t)t * 64 + k % 64) * 2, &b, 2);
+        }
+    std::vector<int> U(nu);
+    for (int s = 0; s < nu; s++) U[s] = (s * 7 + 3) % NT;   // distinct (7 is prime to 24)
+    const uint64_t gu_a = gu.bo().address() + 0x80000000ull, dn_a = dn.bo().address() + 0x80000000ull, io_a = io.bo().address() + 0x80000000ull;
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    for (int col = 0; col < 8; col++)
+        for (int b = 10; b < 16; b++)
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(b), chn(b & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 11, (uint32_t)gu_a);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 12, (uint32_t)(gu_a >> 32));
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 13, (uint32_t)dn_a);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 14, (uint32_t)(dn_a >> 32));
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 3);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 16, (uint32_t)io_a);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 17, (uint32_t)(io_a >> 32));
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 19, (uint32_t)NOPOFF);
+    for (int s = 0; s < nu; s++) seq->rtp_write(HUB, HUB_TK + 4 * (1280 + s), (uint32_t)U[s]);
+    seq->rtp_write(HUB, HUB_TK + 4 * 1344, (uint32_t)nu);
+    for (int rho = 0; rho < rounds; rho++) {
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 18, (uint32_t)rho);
+        seq->rtp_write(HUB, HUB_START_LOCK, 1);
+        for (int c = 0; c < 16; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((EY + ((size_t)rho * 16 + c) * 96 * Y_UNIT * 4) / 4)}, {1, 1, 1, (uint32_t)(96 * Y_UNIT)}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    }
+    seq->cmds2seq();
+    double us = 0;
+    for (int it = 0; it <= iters; it++) {
+        for (size_t i = EY; i < io.size(); i += 4) *(float*)(io.data() + i) = -1.0f;
+        io.sync_to_device();
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io, rw);
+        run.start();
+        ert_cmd_state st = wait_run(run, 20000);
+        if (it > 0) us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        io.sync_from_device();
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::printf("run state %d; y units written per round and channel:", (int)st);
+            for (int rho = 0; rho < rounds; rho++) {
+                std::printf("\n  round %d:", rho);
+                for (int c = 0; c < 16; c++) {
+                    int n = 0;
+                    for (int u = 0; u < 96; u++) n += *(float*)(io.data() + EY + (((size_t)rho * 16 + c) * 96 + u) * Y_UNIT * 4) != -1.0f;
+                    std::printf(" %d", n);
+                }
+            }
+            std::printf("\n");
+            return 2;
+        }
+    }
+    double err2 = 0, ref2 = 0, worst = 0, nop_abs = 0;
+    int nchk = 0;
+    for (int rho = 0; rho < rounds; rho++)
+        for (int e = 0; e < 8; e++) {
+            const int sl = 8 * rho + e;
+            if (sl >= nu) {
+                for (int r = 0; r < 2; r++) {
+                    const float* y = (const float*)(io.data() + EY) + ((size_t)rho * 16 + e + 8 * r) * 96 * Y_UNIT;
+                    for (int i = 0; i < 96 * Y_UNIT; i++) nop_abs = std::max(nop_abs, (double)std::fabs(y[i]));
+                }
+                continue;
+            }
+            const int id = U[sl];
+            for (int t = 0; t < 8; t++) {
+                auto bfpq = [](std::vector<float> v) {
+                    for (size_t b = 0; b < v.size() / 8; b++) {
+                        float m = 0;
+                        for (int i = 0; i < 8; i++) m = std::max(m, std::fabs(v[8 * b + i]));
+                        if (m == 0) continue;
+                        const float sc = std::ldexp(1.0f, std::ilogb(m) - 6);
+                        for (int i = 0; i < 8; i++) v[8 * b + i] = std::min(127.f, std::max(-128.f, std::nearbyint(v[8 * b + i] / sc))) * sc;
+                    }
+                    return v;
+                };
+                auto chain = [&](const std::vector<float>& x, bool qh, std::vector<double>& z) {
+                    std::vector<double> g(2 * FFH);
+                    ref_rows(g.data(), gu.data() + (size_t)id * GU_E, 0, 24, 9, x.data());
+                    std::vector<float> h(1280, 0.0f);
+                    for (int j = 0; j < 36; j++)
+                        for (int i = 0; i < 32; i++) {
+                            const double gv = g[64 * j + i], uv = g[64 * j + 32 + i];
+                            h[32 * j + i] = bf2f(f2bf((float)(4 * std::tanh(gv / 4) / (1 + std::exp(-gv)) * 25 * std::tanh(uv / 25))));
+                        }
+                    if (qh) h = bfpq(h);
+                    ref_rows(z.data(), dn.data() + (size_t)id * DN_E, 0, 24, 5, h.data());
+                };
+                std::vector<double> z(D), zq(D);
+                chain(xv[t], false, z);
+                if (std::getenv("MOE8_V")) chain(bfpq(xv[t]), true, zq);
+                double e2 = 0, r2 = 0, q2 = 0;
+                for (int r = 0; r < 2; r++)
+                    for (int gq = 0; gq < 12; gq++) {
+                        const float* y = (const float*)(io.data() + EY) + (((size_t)rho * 16 + e + 8 * r) * 96 + gq * 8 + t) * Y_UNIT;
+                        for (int i = 0; i < 96; i++) { const double d = y[i] - z[1152 * r + 96 * gq + i]; e2 += d * d; if (std::getenv("MOE8_V")) { const double dq = zq[1152 * r + 96 * gq + i] - z[1152 * r + 96 * gq + i]; q2 += dq * dq; } r2 += z[1152 * r + 96 * gq + i] * z[1152 * r + 96 * gq + i]; }
+                    }
+                if (std::getenv("MOE8_V")) std::printf("  slot %d token %d rel %.3e (fully bfp-quantized reference %.3e)\n", sl, t, std::sqrt(e2 / r2), std::sqrt(q2 / r2));
+                err2 += e2; ref2 += r2; nchk++;
+                worst = std::max(worst, std::sqrt(e2 / r2));
+            }
+        }
+    const double us1 = us / std::max(iters, 1);
+    std::printf("moe8 nu=%d rounds=%d: %d (expert, token) pairs, rel rms err %.3e (worst %.3e), NOP max |y| %.1e; %.1f us per run (%.1f us per round)\n", nu, rounds, nchk,
+                std::sqrt(err2 / std::max(ref2, 1e-30)), worst, nop_abs, us1, us1 / rounds);
+    return std::sqrt(err2 / std::max(ref2, 1e-30)) < 3e-2 && nop_abs == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
     if (mode == "proj8") return proj8_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
+    if (mode == "moe8") return moe8_test(argc > 2 ? std::atoi(argv[2]) : 1, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
     if (mode == "proj") return proj_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 3, argc > 4 ? std::atoi(argv[4]) : 1);
     if (mode == "mixc") {

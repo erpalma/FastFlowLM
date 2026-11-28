@@ -28,23 +28,23 @@ COLS = 8
 import os
 STREAM_ROWS = int(os.environ.get("DEC_ROWS", "2"))   # 1: debug build, shim S2MM 1 of column 0 takes the hub trace
 UNIT = 4736          # bytes: one Q4_K block of 32 x 256
-RING = 4             # units in flight per core
+RING = 3             # units in flight per core
 Y_UNIT = 96          # floats: one row group (3 row blocks)
 X_MAX = 3072         # bf16: the widest input (o proj)
-STACK = 6144         # bytes: decode_core frame is ~3.6 KB
+STACK = 5120         # bytes: decode_core frame
 GLUE_A, GLUE_B = 9216, 3072   # floats: the scratch buffers of a glue_up core (OP_ATTN's layout in kernel/glue.hpp)
 GLUE_DN_A, GLUE_DN_B = 12352, 32   # floats: of a glue_dn core (OP_MIX: 5 states of 2304, a 768 chunk, scalars)
 GU = 1152            # floats: the gate / up rows of an expert half
 H_PAD = 1280         # bf16: h, zero padded to the down matrix's columns
-TK = 272             # words of the hub's top-k buffer [logits 128][bias 128][ids 8][weights 8]; every core's rl has this type too
-SC_BYTES = 34688     # the scratch union every op carves its work areas from (kernel/decode_core.cc)
+TK = 1920            # words of the hub's routing buffer (kernel/hub.cc); the hub-adjacent core takes it as its top-k buffer
+RLW = 16             # words of a stream core's rl (the glue hand-off)
+SC_BYTES = 44800     # the scratch union every op carves its work areas from (kernel/decode_core.cc)
 
 
-def stream_core(ct, unit_ty, y_ty, sc_ty, fn, hb, tk, row):
+def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     w = [aie.buffer(ct.tile, unit_ty, name=f"w{i}_{ct.row}_{ct.col}") for i in range(RING)]
     y = [aie.buffer(ct.tile, y_ty, name=f"y{i}_{ct.row}_{ct.col}") for i in range(2)]
-    sc = aie.buffer(ct.tile, sc_ty, name=f"sc_{ct.row}_{ct.col}")
-    rl = aie.buffer(ct.tile, np.ndarray[(TK,), np.dtype[np.int32]], name=f"rl_{ct.row}_{ct.col}")
+    rl = aie.buffer(ct.tile, rl_ty, name=f"rl_{ct.row}_{ct.col}")
     aie.lock(ct.tile, lock_id=8, init=0)   # GL_GO
     aie.lock(ct.tile, lock_id=9, init=0)   # GL_DONE
     w_prod = aie.lock(ct.tile, lock_id=0, init=RING)
@@ -55,7 +55,7 @@ def stream_core(ct, unit_ty, y_ty, sc_ty, fn, hb, tk, row):
     @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs("decode_core.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            fn(*w, *y, sc, hb, rl if tk is None else tk, row, rl)
+            fn(*w, *y, sc, scp, rl if tk is None else tk, row, rl)
 
     @aie.mem(ct.tile)
     def mem_body(block):
@@ -91,7 +91,7 @@ def glue_core(ct, partner, fn, obj, na, nb):
 
 
 HUB_COL, HUB_ROW = 0, 3     # CT index: core (0, 5)
-HUB_OUT, HUB_IN, HUB_ARGS, HUB_TR = 0x8000, 0x8100, 0x8200, 0x8300   # fixed addresses: the host writes args
+HUB_OUT, HUB_IN, HUB_ARGS, HUB_TR, HUB_TK = 0x8000, 0x8100, 0x8200, 0x8300, 0x8400   # fixed addresses: the host writes args
 HUB_STACK = 4096
 # Control packet ids, hub -> shim j, and the read responses (kernel/hub.cc has the same table). Found by search:
 # aiecc merges the rules of flows that leave a switch the same way into one mask/match pair, and the switch takes
@@ -104,7 +104,7 @@ def hub_core(ct):
     u32 = np.dtype[np.uint32]
     out = aie.buffer(ct.tile, np.ndarray[(8,), u32], name="hub_out", address=HUB_OUT)
     inp = aie.buffer(ct.tile, np.ndarray[(4,), u32], name="hub_in", address=HUB_IN)
-    args = aie.buffer(ct.tile, np.ndarray[(16,), np.dtype[np.int32]], name="hub_args", address=HUB_ARGS)
+    args = aie.buffer(ct.tile, np.ndarray[(32,), np.dtype[np.int32]], name="hub_args", address=HUB_ARGS)
     out_prod = aie.lock(ct.tile, lock_id=6, init=1)
     out_cons = aie.lock(ct.tile, lock_id=7, init=0)
     in_prod = aie.lock(ct.tile, lock_id=8, init=1)
@@ -114,11 +114,11 @@ def hub_core(ct):
     tr_prod = aie.lock(ct.tile, lock_id=11, init=1)
     tr_cons = aie.lock(ct.tile, lock_id=12, init=0)
     # top-k with core (0, 3) below: tk = [logits 128][bias 128][ids 8][weights 8]
-    tk = aie.buffer(ct.tile, np.ndarray[(TK,), np.dtype[np.int32]], name="hub_tk")
+    tk = aie.buffer(ct.tile, np.ndarray[(TK,), np.dtype[np.int32]], name="hub_tk", address=HUB_TK)
     aie.lock(ct.tile, lock_id=13, init=1)   # TK_PROD
     aie.lock(ct.tile, lock_id=14, init=0)   # TK_CONS
     aie.lock(ct.tile, lock_id=15, init=0)   # TK_DONE
-    ty = [np.ndarray[(8,), u32], np.ndarray[(4,), u32], np.ndarray[(16,), np.dtype[np.int32]], np.ndarray[(4,), u32],
+    ty = [np.ndarray[(8,), u32], np.ndarray[(4,), u32], np.ndarray[(32,), np.dtype[np.int32]], np.ndarray[(4,), u32],
           np.ndarray[(TK,), np.dtype[np.int32]]]
     if NEW_LINK_API:
         fn = aie.external_func("hub", ty, link_with="hub.o")
@@ -165,9 +165,8 @@ def design():
             unit_ty = np.ndarray[(UNIT,), np.dtype[np.uint8]]
             y_ty = np.ndarray[(Y_UNIT,), np.dtype[np.float32]]
             sc_ty = np.ndarray[(SC_BYTES,), np.dtype[np.uint8]]
-            hb_ty = np.ndarray[(H_PAD,), np.dtype[np.uint16]]
-            rl_ty = np.ndarray[(TK,), np.dtype[np.int32]]
-            args = [unit_ty] * RING + [y_ty] * 2 + [sc_ty, hb_ty, rl_ty, T.i32(), rl_ty]
+            rl_ty = np.ndarray[(RLW,), np.dtype[np.int32]]
+            args = [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, rl_ty, T.i32(), rl_ty]
             def glue_args(na, nb):
                 return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]],
                                                          np.ndarray[(nb,), np.dtype[np.float32]]]
@@ -179,16 +178,17 @@ def design():
             hub = CT[HUB_ROW][HUB_COL]
             hub_tk = hub_core(hub)
             for j in range(COLS):
-                # h of expert slot j: in the row 3 tile, shared with row 4 (locks 4-7 there)
-                hb = aie.buffer(CT[1][j].tile, hb_ty, name=f"hb_{j}")
+                # h of expert slot j: both cores write their half into the landing zones of both scratch buffers
+                # (kernel/decode_core.cc); the handshake locks 4-7 are in the row 3 tile
+                scb = [aie.buffer(CT[1 + r][j].tile, sc_ty, name=f"sc_{CT[1 + r][j].row}_{j}") for r in range(2)]
                 aie.lock(CT[1][j].tile, lock_id=4, init=0)   # HB_H2: row 3 wrote its half
                 aie.lock(CT[1][j].tile, lock_id=5, init=0)   # HB_H3: row 4 wrote its half
                 aie.lock(CT[1][j].tile, lock_id=6, init=1)   # HB_C2: row 3 took the whole h
                 aie.lock(CT[1][j].tile, lock_id=7, init=1)   # HB_C3: row 4 took the whole h
                 for r in range(STREAM_ROWS):
-                    tk = hub_tk if (j == HUB_COL and r == 1) else None
+                    tk = None   # stage B: hub_tk if (j == HUB_COL and r == 1)
                     st = CT[1 + r][j]
-                    partner = stream_core(st, unit_ty, y_ty, sc_ty, fn, hb, tk, j + COLS * r)
+                    partner = stream_core(st, unit_ty, y_ty, rl_ty, fn, scb[r], scb[1 - r], tk, j + COLS * r)
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:

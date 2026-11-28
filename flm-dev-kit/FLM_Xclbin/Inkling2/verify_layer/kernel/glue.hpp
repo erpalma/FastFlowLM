@@ -42,7 +42,7 @@
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 namespace {
 constexpr int UNIT = 4736;
-constexpr int RING = 4;
+constexpr int RING = 3;
 constexpr int X_OFF = 128;
 constexpr int Y_UNIT = 96;
 constexpr int OP_RMS = 16, OP_ATTN = 17, OP_MIX = 18, OP_CTOUT = 19;
@@ -458,9 +458,9 @@ __attribute__((noinline)) void attn_unit(const float* a, float* b, const bf16* u
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 }  // namespace
 
-extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0, float* y1, volatile int32_t* rl,
+extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1, volatile int32_t* rl,
                           float* a, float* b) {
-    uint8* const W[RING] = {w0, w1, w2, w3};
+    uint8* const W[RING] = {w0, w1, w2};
     float* const Y[2] = {y0, y1};
     aie::set_rounding(aie::rounding_mode::conv_even);
     p_acquire(GL_GO);

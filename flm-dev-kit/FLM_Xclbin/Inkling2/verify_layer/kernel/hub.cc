@@ -30,6 +30,39 @@ static void trace(volatile uint32_t* tr, const int32_t* args, uint32_t v) {
     _lock_release(TR_CONS);
 }
 
+// MoE call for 8 tokens (args[15] = 3): one round of expert slots. tk holds the union of the tokens' experts, U[0 .. nu);
+// round rho gives column e the expert U[8 rho + e] (none: a NOP task). Per channel: the header + x task (8 units at
+// args[16, 17], a NOP unit at that + args[19]; shim BD HDR_BD + ch), then the expert's half of gate_up (GU_BD + ch) and
+// down (DN_BD + ch); args[18] = rho, [11 .. 14] as above.
+static constexpr uint32_t HDR_BD = 10, HDR_BYTES = 8 * UNIT;
+static constexpr int TK_UNION = 1280, TK_NU = 1344;
+
+static void experts8(uint32_t* out, const int32_t* args, const int32_t* tk) {
+    const uint32_t rho = (uint32_t)args[18], nu = (uint32_t)tk[TK_NU];
+    const uint32_t h_lo = (uint32_t)args[16], h_hi = (uint32_t)args[17], nop = (uint32_t)args[19];
+    const uint32_t gu_lo = (uint32_t)args[11], gu_hi = (uint32_t)args[12], dn_lo = (uint32_t)args[13], dn_hi = (uint32_t)args[14];
+    for (uint32_t c = 0; c < 16; c++) {
+        const uint32_t e = c & 7, ch = c >> 3;
+        if (8 * rho + e < nu) hub_ctrl::shim_bd(out, CTRL_ID[e], HDR_BD + ch, h_lo, h_hi, 0, HDR_BYTES / 4);
+        else hub_ctrl::shim_bd(out, CTRL_ID[e], HDR_BD + ch, h_lo, h_hi, nop, UNIT / 4);
+        hub_ctrl::shim_push(out, CTRL_ID[e], ch, HDR_BD + ch);
+    }
+    for (uint32_t c = 0; c < 16; c++) {
+        const uint32_t e = c & 7, ch = c >> 3, s = 8 * rho + e;
+        if (s >= nu) continue;
+        const uint32_t id = (uint32_t)tk[TK_UNION + s];
+        hub_ctrl::shim_bd(out, CTRL_ID[e], GU_BD + ch, gu_lo, gu_hi, id * (2 * GU_HALF) + ch * GU_HALF, GU_HALF / 4);
+        hub_ctrl::shim_push(out, CTRL_ID[e], ch, GU_BD + ch);
+    }
+    for (uint32_t c = 0; c < 16; c++) {
+        const uint32_t e = c & 7, ch = c >> 3, s = 8 * rho + e;
+        if (s >= nu) continue;
+        const uint32_t id = (uint32_t)tk[TK_UNION + s];
+        hub_ctrl::shim_bd(out, CTRL_ID[e], DN_BD + ch, dn_lo, dn_hi, id * (2 * DN_HALF) + ch * DN_HALF, DN_HALF / 4);
+        hub_ctrl::shim_push(out, CTRL_ID[e], ch, DN_BD + ch);
+    }
+}
+
 static volatile uint32_t* g_tr;
 static void tp(uint32_t v) { _lock_acquire(TR_PROD); g_tr[0] = v; _lock_release(TR_CONS); }
 
@@ -57,6 +90,7 @@ static void moe(uint32_t* out, const int32_t* args, float* tk) {
 
 extern "C" void hub(uint32_t* out, uint32_t* in, int32_t* args, uint32_t* tr, float* tk) {
     _lock_acquire(START);
+    if (args[15] == 3) { experts8(out, args, (const int32_t*)tk); return; }
     if (args[15] == 1) { moe(out, args, tk); return; }
     trace(tr, args, 1);
     static uint32_t base_lo, base_hi;

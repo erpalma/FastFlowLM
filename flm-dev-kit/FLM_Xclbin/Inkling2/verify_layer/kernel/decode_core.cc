@@ -37,9 +37,9 @@
 #include "common.hpp"
 
 static constexpr int UNIT = 4736;
-static constexpr int RING = 4;
+static constexpr int RING = 3;
 static constexpr int X_OFF = 128;
-static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_GLUE = 16;
+static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_NOP = 9, OP_EXPERT8 = 10, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
 static constexpr int GL_GO = 8, GL_DONE = 9;                       // the glue core hand-off, own locks
@@ -73,7 +73,7 @@ static inline __attribute__((always_inline)) bfp_vec to_bfp(aie::vector<bf16, 64
 // One Q4_K block times the 8 tokens' x of its column block (xt: its 32 bfp16 tiles [kt][token][k 8]; b2: the min
 // tile [token][group 8] of the group sums), into acc[hp][row r 8][token 8] fp32 (hp as in gemv_block). ss: scratch
 // for the scale splats (8 x 64 bf16).
-static inline void gemv_block8(float* __restrict acc, const uint8* __restrict blk, const bfp16ebs8* __restrict xt, const bfp16ebs8* __restrict b2,
+static inline __attribute__((always_inline)) void gemv_block8(float* __restrict acc, const uint8* __restrict blk, const bfp16ebs8* __restrict xt, const bfp16ebs8* __restrict b2,
                                bf16* __restrict ss) {
     const bfp_vec bm = aie::block_vector_input_buffer_stream<bfp16ebs8, 64>(b2).pop();
     for (int hp = 0; hp < 4; hp++) {
@@ -123,26 +123,48 @@ using v16 = aie::vector<float, 16>;
 static inline __attribute__((always_inline)) v16 fmul(v16 a, v16 b) { return aie::mul(a, b).to_vector<float>(); }
 static inline __attribute__((always_inline)) v16 fmul(v16 a, float b) { return aie::mul(a, b).to_vector<float>(); }
 
-// sc: one scratch buffer every op carves its work areas from (the ops never overlap in time on a core). The single
-// token ops' areas are at SC_*; OP_PROJ8 has its own (P8_*): the 8 tokens' x as bfp16 tiles takes most of the tile.
-static constexpr int SC_X = 0, SC_ACC = 6144, SC_XN = 9216, SC_XS = 11264, SC_XR = 11392, SC_SS = 15488, SC_GU = 17536;   // bytes
-static constexpr int P8_X = 0, P8_B2 = 27648, P8_ACC = 28544, P8_SS = 31616, P8_STG = 33664, SC_BYTES = 34688;
-static constexpr int P8_GS = P8_ACC;   // the group sums of x (fp32, [8][K / 32]) live in acc and ss until the min tiles are built
 
-extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8* w2, uint8* w3, float* y0, float* y1, uint8* sc, bf16* hb,
+// tanh in fp32: [7/6] Pade of x clamped to +-4.97 (abs error < 1e-4 everywhere, ~1e-7 for |x| < 2; the bf16 tanh
+// of the AIE API is ~2 % off on small arguments, which situ hits through tanh(u / 25)); 1 / den is the API inverse
+// with two Newton steps
+static __attribute__((noinline)) v16 tanh_f32(v16 x) {
+    x = aie::max(aie::min(x, 4.97f), -4.97f);
+    const v16 x2 = fmul(x, x);
+    const v16 num = fmul(x, aie::add(fmul(x2, aie::add(fmul(x2, aie::add(x2, 378.0f)), 17325.0f)), 135135.0f));
+    const v16 den = aie::add(fmul(x2, aie::add(fmul(x2, aie::add(fmul(x2, 28.0f), 3150.0f)), 62370.0f)), 135135.0f);
+    v16 r = aie::inv(den);
+    r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
+    r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
+    return fmul(num, r);
+}
+
+// h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 16; fp32, h rounded to bf16
+static void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
+    AIE_LOOP_NO_UNROLL
+    for (int k = 0; k < n; k += 16) {
+        const v16 gv = aie::load_v<16>(g + k), uv = aie::load_v<16>(u + k);
+        const v16 t1 = tanh_f32(fmul(gv, 0.25f)), t2 = tanh_f32(fmul(gv, 0.5f)), t3 = tanh_f32(fmul(uv, 0.04f));
+        const v16 s = fmul(fmul(t1, t3), aie::add(t2, 1.0f));
+        aie::store_v(h + k, aie::mul(s, 50.0f).to_vector<bf16>());
+    }
+}
+
+// sc: one scratch buffer every op carves its work areas from (the ops never overlap in time on a core), bytes.
+// OP_PROJ8: the 8 tokens' x as bfp16 tiles takes most of the tile (K up to 3072). OP_EXPERT8 (K 2304, then 1280):
+// x tiles, the min tiles, the accumulators of two groups, the scale splats / h staging, and the landing zone L of h
+// (all 8 tokens, bfp tiles [kt][token][k 8], K padded to 1280, then the group sums): both cores of a column write
+// their half of h into both landing zones.
+static constexpr int P8_X = 0, P8_B2 = 27648, P8_ACC = 28544, P8_SS = 31616, P8_STG = 33664;
+static constexpr int E_X = 0, E_B2 = 20736, E_ACC = 21632, E_HB = 27776, E_L = 29568, E_GS = 41088, SC_BYTES = 44800;
+static constexpr int P8_GS = P8_ACC;   // the group sums of x (fp32, [8][K / 32]) live in acc and ss until the min tiles are built
+static constexpr int L_TILES = 160;    // tiles of h (8 tokens x 8 k each): 1152 real + zero padding to 1280
+
+extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1, uint8* sc, uint8* scp,
                             int32_t* tkb, int32_t row, volatile int32_t* rl) {
-    bf16* const x = (bf16*)(sc + SC_X);
-    float* const acc = (float*)(sc + SC_ACC);
-    float* const xnr = (float*)(sc + SC_XN);
-    bf16* const xs = (bf16*)(sc + SC_XS);
-    bf16* const xr = (bf16*)(sc + SC_XR);
-    bf16* const ss = (bf16*)(sc + SC_SS);
-    float* const gu = (float*)(sc + SC_GU);
-    int32_t* const tk = tkb;
     aie::set_rounding(aie::rounding_mode::conv_even);
     const int ch = row;   // the shim channel feeding this core: col + 8 row
     row >>= 3;
-    uint8* const W[RING] = {w0, w1, w2, w3};
+    uint8* const W[RING] = {w0, w1, w2};
     float* const Y[2] = {y0, y1};
     int wi = 0, yi = 0;
     auto take = [&]() -> const uint8* { _lock_acquire(W_CONS); return W[wi]; };
@@ -164,6 +186,62 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             n -= k; off += k;
         }
     };
+    // the 8 tokens' x (ncb column blocks; host layout [64-column chunk][token 8][64] bf16) as bfp16 tiles xt, and the
+    // min tiles b2 of their 32-column group sums; gs, stg: scratch (gs: 8 x 8 ncb floats, stg: 1024 bytes)
+    auto load_x = [&](int ncb, bfp16ebs8* xt, bfp16ebs8* b2, float* gs, uint8* stg) __attribute__((noinline)) {
+        const bfloat16 one = bfloat16(1.0f);
+        const int gpr = ncb * 8;
+        aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(xt);
+        for (int c = 0; c < ncb * 4; c++) {
+            read(stg, 1024);
+            const bf16* sg = (const bf16*)stg;
+            for (int s = 0; s < 8; s++) {
+                aie::vector<bf16, 16> v0 = aie::concat(aie::load_v<8>(sg + 8 * s), aie::load_v<8>(sg + 64 + 8 * s));
+                aie::vector<bf16, 16> v1 = aie::concat(aie::load_v<8>(sg + 128 + 8 * s), aie::load_v<8>(sg + 192 + 8 * s));
+                aie::vector<bf16, 16> v2 = aie::concat(aie::load_v<8>(sg + 256 + 8 * s), aie::load_v<8>(sg + 320 + 8 * s));
+                aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
+                xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
+            }
+            for (int m = 0; m < 8; m++)
+                for (int hh = 0; hh < 2; hh++)
+                    gs[m * gpr + 2 * c + hh] = aie::reduce_add(aie::mul(aie::load_v<32>(sg + 64 * m + 32 * hh), one).to_vector<float>());
+        }
+        give();
+    };
+    // the min tiles [token][group 8] per column block from the group sums gs [8][8 ncb]
+    auto build_b2 = [&](int ncb, bfp16ebs8* b2, const float* gs) __attribute__((noinline)) {
+        const int gpr = ncb * 8;
+        aie::block_vector_output_buffer_stream<bfp16ebs8, 64> bo(b2);
+        for (int cb = 0; cb < ncb; cb++) {
+            aie::vector<float, 16> a0 = aie::concat(aie::load_v<8>(gs + 0 * gpr + 8 * cb), aie::load_v<8>(gs + 1 * gpr + 8 * cb));
+            aie::vector<float, 16> a1 = aie::concat(aie::load_v<8>(gs + 2 * gpr + 8 * cb), aie::load_v<8>(gs + 3 * gpr + 8 * cb));
+            aie::vector<float, 16> a2 = aie::concat(aie::load_v<8>(gs + 4 * gpr + 8 * cb), aie::load_v<8>(gs + 5 * gpr + 8 * cb));
+            aie::vector<float, 16> a3 = aie::concat(aie::load_v<8>(gs + 6 * gpr + 8 * cb), aie::load_v<8>(gs + 7 * gpr + 8 * cb));
+            aie::accum<accfloat, 64> a;
+            a.from_vector(aie::concat(aie::concat(a0, a1), aie::concat(a2, a3)));
+            bo << to_bfp(a);
+        }
+    };
+    // one group (ncb column blocks of 3 row blocks) of weights times the 8 tokens' x tiles into acc [block 3][256], reps times (bench)
+    auto group8 = [&](float* acc8, int ncb, const bfp16ebs8* xt, const bfp16ebs8* b2, bf16* ss8, int reps) __attribute__((noinline)) {
+        for (int cb = 0; cb < ncb; cb++)
+            for (int b = 0; b < 3; b++) {
+                const uint8* blk = take();
+                for (int r = 0; r < reps; r++) gemv_block8(acc8 + 256 * b, blk, (const bfp16ebs8*)((const uint8*)xt + 32 * 72 * cb), (const bfp16ebs8*)((const uint8*)b2 + 72 * cb), ss8);
+                give();
+            }
+    };
+    // a group's accumulators (3 blocks) as 8 y units, one per token (y[32 b + i] as OP_GEMV_Q4K)
+    auto emit8 = [&](const float* acc8) __attribute__((noinline)) {
+        for (int m = 0; m < 8; m++) {
+            float* y = y_get();
+            for (int s = 0; s < 12; s++) {
+                const int b = s >> 2, H = (s >> 1) & 1, par = s & 1;
+                for (int r = 0; r < 8; r++) y[32 * b + 16 * H + 2 * r + par] = acc8[64 * s + 8 * r + m];
+            }
+            y_put();
+        }
+    };
     for (;;) {
         cur = take();
         const volatile int* h = (const volatile int*)cur;
@@ -171,120 +249,90 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
         off = X_OFF;
         if (op == OP_PROJ8) {
             const int ng = a1, ncb = a2, reps = h[3] > 1 ? h[3] : 1;
-            const int nch = ncb * 4, gpr = ncb * 8;   // 64-column chunks; 32-column groups per token row
-            uint8* const stg = sc + P8_STG;
-            float* const gs = (float*)(sc + P8_GS);   // [token][group]
             bfp16ebs8* const xt = (bfp16ebs8*)(sc + P8_X);
             bfp16ebs8* const b2 = (bfp16ebs8*)(sc + P8_B2);
             bf16* const ss8 = (bf16*)(sc + P8_SS);
             float* const acc8 = (float*)(sc + P8_ACC);
-            const bfloat16 one = bfloat16(1.0f);
-            {
-                aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(xt);
-                for (int c = 0; c < nch; c++) {
-                    read(stg, 1024);
-                    const bf16* sg = (const bf16*)stg;
-                    for (int s = 0; s < 8; s++) {
-                        aie::vector<bf16, 16> v0 = aie::concat(aie::load_v<8>(sg + 8 * s), aie::load_v<8>(sg + 64 + 8 * s));
-                        aie::vector<bf16, 16> v1 = aie::concat(aie::load_v<8>(sg + 128 + 8 * s), aie::load_v<8>(sg + 192 + 8 * s));
-                        aie::vector<bf16, 16> v2 = aie::concat(aie::load_v<8>(sg + 256 + 8 * s), aie::load_v<8>(sg + 320 + 8 * s));
-                        aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
-                        xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
-                    }
-                    for (int m = 0; m < 8; m++)
-                        for (int hh = 0; hh < 2; hh++)
-                            gs[m * gpr + 2 * c + hh] = aie::reduce_add(aie::mul(aie::load_v<32>(sg + 64 * m + 32 * hh), one).to_vector<float>());
-                }
-                give();
-            }
-            {
-                aie::block_vector_output_buffer_stream<bfp16ebs8, 64> bo(b2);
-                for (int cb = 0; cb < ncb; cb++) {
-                    aie::vector<float, 16> a0 = aie::concat(aie::load_v<8>(gs + 0 * gpr + 8 * cb), aie::load_v<8>(gs + 1 * gpr + 8 * cb));
-                    aie::vector<float, 16> a1 = aie::concat(aie::load_v<8>(gs + 2 * gpr + 8 * cb), aie::load_v<8>(gs + 3 * gpr + 8 * cb));
-                    aie::vector<float, 16> a2 = aie::concat(aie::load_v<8>(gs + 4 * gpr + 8 * cb), aie::load_v<8>(gs + 5 * gpr + 8 * cb));
-                    aie::vector<float, 16> a3 = aie::concat(aie::load_v<8>(gs + 6 * gpr + 8 * cb), aie::load_v<8>(gs + 7 * gpr + 8 * cb));
-                    aie::accum<accfloat, 64> a;
-                    a.from_vector(aie::concat(aie::concat(a0, a1), aie::concat(a2, a3)));
-                    bo << to_bfp(a);
-                }
-            }
+            float* const gs = (float*)(sc + P8_GS);   // [token][group]
+            load_x(ncb, xt, b2, gs, sc + P8_STG);
+            build_b2(ncb, b2, gs);
             for (int g = 0; g < ng; g++) {
                 for (int i = 0; i < 12 * 64; i += 64) aie::store_v(acc8 + i, aie::zeros<float, 64>());
-                for (int cb = 0; cb < ncb; cb++)
-                    for (int b = 0; b < 3; b++) {
-                        const uint8* blk = take();
-                        for (int r = 0; r < reps; r++) gemv_block8(acc8 + 256 * b, blk, (const bfp16ebs8*)((const uint8*)xt + 32 * 72 * cb), (const bfp16ebs8*)((const uint8*)b2 + 72 * cb), ss8);
-                        give();
+                group8(acc8, ncb, xt, b2, ss8, reps);
+                emit8(acc8);
+            }
+        } else if (op == OP_EXPERT8) {
+            // one half (row) of an expert for 8 tokens: x = 8 x 2304 bf16 after the header (OP_PROJ8's layout), then gate_up
+            // groups 12 row .. 12 row + 11 (row blocks 2 j = gate, 2 j + 1 = up), situ per pair of groups (3 gate + 3 up
+            // blocks = 96 values of h), the halves of h meet in the landing zones, then down groups 12 row .. 12 row + 11
+            // over the whole h: 12 groups x 8 tokens = 96 y units
+            bfp16ebs8* const xt = (bfp16ebs8*)(sc + E_X);
+            bfp16ebs8* const b2 = (bfp16ebs8*)(sc + E_B2);
+            float* const acc8 = (float*)(sc + E_ACC);
+            bf16* const ss8 = (bf16*)(sc + E_HB);
+            bf16* const hbf = (bf16*)(sc + E_HB);                  // h of a pair of groups [block 3][hp 4][r 8][token 8]
+            uint16_t* const tg = (uint16_t*)(sc + E_HB + 1536);    // one tile being built [token][k 8]
+            uint8* const L = sc + E_L;
+            uint8* const Lp = scp + E_L;
+            float* const gsL = (float*)(sc + E_GS);                // [token][40 groups of 32 columns]
+            float* const gsP = (float*)(scp + E_GS);
+            load_x(9, xt, b2, acc8, (uint8*)acc8 + 2304);
+            build_b2(9, b2, acc8);
+            // the peer finished reading the landing zones of the last round
+            if (row == 0) _lock_acquire(HB_C3); else _down_lock_acquire(HB_C2);
+            mem_barrier();
+            for (int p = 0; p < 6; p++) {
+                for (int i = 0; i < 24 * 64; i += 64) aie::store_v(acc8 + i, aie::zeros<float, 64>());
+                for (int gi = 0; gi < 2; gi++) group8(acc8 + 768 * gi, 9, xt, b2, ss8, 1);
+                for (int t = 0; t < 3; t++) situ(hbf + 256 * t, acc8 + 512 * t, acc8 + 512 * t + 256, 256);
+                // group sums of h (the min terms of the down projection): block t = one group of 32 columns
+                for (int t = 0; t < 3; t++) {
+                    aie::vector<float, 16> sv = aie::zeros<float, 16>();
+                    for (int q = 0; q < 16; q++) sv = aie::add(sv, to_f32<16>(aie::load_v<16>(hbf + 256 * t + 16 * q)));
+                    alignas(32) float tmp[8];
+                    aie::store_v(tmp, aie::add(sv.extract<8>(0), sv.extract<8>(1)));
+                    const int gam = 18 * row + 3 * p + t;
+                    for (int m = 0; m < 8; m++) { gsL[m * 40 + gam] = tmp[m]; gsP[m * 40 + gam] = tmp[m]; }
+                }
+                mem_barrier();
+                {
+                    const uint16_t* hu = (const uint16_t*)hbf;
+                    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8*)(L + 72 * (72 * row + 12 * p)));
+                    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xp((bfp16ebs8*)(Lp + 72 * (72 * row + 12 * p)));
+                    for (int kt = 0; kt < 12; kt++) {
+                        for (int m = 0; m < 8; m++)
+                            for (int k = 0; k < 8; k++) {
+                                const int idx = 8 * kt + k, i = idx & 31;
+                                tg[8 * m + k] = hu[(idx >> 5) * 256 + 64 * (2 * (i >> 4) + (i & 1)) + 8 * ((i >> 1) & 7) + m];
+                            }
+                        const bfp_vec bv = to_bfp(aie::load_v<64>((const bf16*)tg));
+                        xo << bv;
+                        xp << bv;
                     }
-                for (int m = 0; m < 8; m++) {
-                    float* y = y_get();
-                    for (int s = 0; s < 12; s++) {
-                        const int b = s >> 2, H = (s >> 1) & 1, par = s & 1;
-                        for (int r = 0; r < 8; r++) y[32 * b + 16 * H + 2 * r + par] = acc8[64 * s + 8 * r + m];
-                    }
-                    y_put();
                 }
             }
-        } else if (op == OP_ROUTER) {
-            // 8 rows of the fp32 router as bf16 hi + lo: x hi (2304) then x lo (2304, into gu) after the header,
-            // then 16 units, row r in units 2 r and 2 r + 1: 18 granule pairs (hi, lo: 64 bf16 each) of column
-            // chunks kc = 18 h + k, then 128 bytes padding. logit = Whi xhi + Whi xlo + Wlo xhi, fp32 accumulation
-            // in registers; one y unit, y[i] = logit of row i
-            bf16* xlo = (bf16*)gu;
-            read((uint8*)x, 2304 * 2);
-            read((uint8*)xlo, 2304 * 2);
-            give();
-            alignas(aie::vector_decl_align) float lg[8];
-            for (int r = 0; r < 8; r++) {
-                aie::accum<accfloat, 64> c0 = aie::zeros<accfloat, 64>(), c1 = c0, c2 = c0;
-                for (int h = 0; h < 2; h++) {
-                    const uint8* u = take();
-                    const bf16* xh = x + 1152 * h;
-                    const bf16* xl = xlo + 1152 * h;
-                    for (int k = 0; k < 18; k++) {
-                        const aie::vector<bf16, 64> wh = aie::load_v<64>((const bf16*)(u + 256 * k)), wl = aie::load_v<64>((const bf16*)(u + 256 * k + 128));
-                        const aie::vector<bf16, 64> a = aie::load_v<64>(xh + 64 * k), b = aie::load_v<64>(xl + 64 * k);
-                        c0 = aie::mac(c0, wh, a);
-                        c1 = aie::mac(c1, wh, b);
-                        c2 = aie::mac(c2, wl, a);
-                    }
-                    give();
-                }
-                lg[r] = aie::reduce_add(aie::add(aie::add(c0.to_vector<float>(), c1.to_vector<float>()), c2.to_vector<float>()));
+            // zero padding of h: tiles 144 .. 159 and the group sums 36 .. 39
+            for (int i = 0; i < 72 * 16; i += 32) aie::store_v(L + 72 * 144 + i, aie::zeros<uint8, 32>());
+            for (int m = 0; m < 8; m++) for (int g = 36; g < 40; g++) gsL[m * 40 + g] = 0.0f;
+            mem_barrier();
+            if (row == 0) { _lock_release(HB_H2); _lock_acquire(HB_H3); } else { _down_lock_release(HB_H3); _down_lock_acquire(HB_H2); }
+            mem_barrier();
+            build_b2(5, b2, gsL);
+            for (int g = 0; g < 12; g++) {
+                for (int i = 0; i < 12 * 64; i += 64) aie::store_v(acc8 + i, aie::zeros<float, 64>());
+                group8(acc8, 5, (const bfp16ebs8*)L, b2, ss8, 1);
+                emit8(acc8);
             }
-            float* y = y_get();
-            for (int i = 0; i < 8; i++) y[i] = lg[i];
-            y_put();
-        } else if (op == OP_TOPK) {
-            // core (0, 3): bias (128 fp32) after the header, then 2 units of router y units (16 x 96 floats, the
-            // logits at y[8 c .. 8 c + 8)); the hub routes (sigmoid, top 8 on p + bias, w = p / sum * 8) and
-            // dispatches the experts; its ids (int32) and weights come back as one y unit
-            float* logits = gu;
-            float* bias = gu + 128;
-            read((uint8*)bias, 512);
+            mem_barrier();
+            if (row == 0) _lock_release(HB_C2); else _down_lock_release(HB_C3);
+        } else if (op == OP_NOP) {
+            // an expert slot with no expert this round: 96 zero y units
             give();
-            int c = 0, o = 0;
-            for (int k = 0; k < 2; k++) {
-                const uint8* u = take();
-                for (; c < 16 && o + 32 <= UNIT; c++, o += 384)
-                    aie::store_v(logits + 8 * c, aie::load_v<8>((const float*)(u + o)));
-                o -= UNIT;
-                give();
+            for (int u = 0; u < 96; u++) {
+                float* y = y_get();
+                for (int i = 0; i < 96; i += 16) aie::store_v(y + i, aie::zeros<float, 16>());
+                y_put();
             }
-            // the hub (tile above) routes: tk = [logits 128][bias 128][ids 8][weights 8]
-            _up_lock_acquire(TK_PROD);
-            mem_barrier();
-            for (int i = 0; i < 256; i += 16) aie::store_v((float*)tk + i, aie::load_v<16>(gu + i));
-            mem_barrier();
-            _up_lock_release(TK_CONS);
-            _up_lock_acquire(TK_DONE);
-            mem_barrier();
-            float* y = y_get();
-            aie::store_v(y, aie::load_v<16>((const float*)tk + 256));
-            y_put();
-            mem_barrier();
-            _up_lock_release(TK_PROD);
         } else if (op >= OP_GLUE) {
             rl[0] = wi;
             rl[1] = yi;
