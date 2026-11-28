@@ -2149,9 +2149,204 @@ static int moe8_test(int nu, int rounds, int iters) {
     return std::sqrt(err2 / std::max(ref2, 1e-30)) < 3e-2 && nop_abs == 0 ? 0 : 1;
 }
 
+// bfp16ebs8 blocks of 8 bf16 (9 B: the largest exponent, 8 int8 mantissas; value q 2^(e - 133)), as the AIE converts under
+// conv_even (the encoder of the SmolVLA operands)
+static void bfp_enc8(uint8_t* out, const uint16_t* v) {
+    int ex[8], mx = 0;
+    for (int i = 0; i < 8; i++) { ex[i] = (v[i] >> 7) & 0xFF; if (ex[i] > mx) mx = ex[i]; }
+    out[0] = (uint8_t)mx;
+    for (int i = 0; i < 8; i++) {
+        int32_t mag = (int32_t)(((uint32_t)v[i] & 0x7Fu) << 16);
+        if (ex[i]) mag |= 0x800000;
+        const int32_t sg = (v[i] & 0x8000u) ? -mag : mag;
+        int sh = 17 + mx - ex[i]; if (sh > 31) sh = 31;
+        int32_t q = sg >> sh;
+        const int32_t rem = sg - (int32_t)((uint32_t)q << sh), half = 1 << (sh - 1);
+        if (rem > half || (rem == half && (q & 1))) q++;
+        if (q > 127) q = 127;
+        out[1 + i] = (uint8_t)(int8_t)q;
+    }
+}
+static void bfp_dec8(float* d, const uint8_t* b) {
+    for (int i = 0; i < 8; i++) d[i] = (float)std::ldexp((double)(int8_t)b[1 + i], (int)b[0] - 133);
+}
+// w (fp32, n a multiple of 8) = hi + lo: hi = bfp(bf16(w)), lo = bfp(bf16(w - hi)); dh, dl: the decoded parts
+static void bfp_split8(const float* w, uint8_t* hi, uint8_t* lo, float* dh) {
+    uint16_t b[8];
+    float r[8];
+    for (int i = 0; i < 8; i++) b[i] = f2bf(w[i]);
+    bfp_enc8(hi, b);
+    bfp_dec8(dh, hi);
+    for (int i = 0; i < 8; i++) b[i] = f2bf(w[i] - dh[i]);
+    bfp_enc8(lo, b);
+    (void)r;
+}
+
+// 8-token routing: 16 channels run OP_ROUTER8 (8 router rows each, K 2304, bfp hi + lo weights and x on mac_8x8_8x8T), the
+// logits go to OP_TOPK8 of core (0, 4), whose hub routes (mode 2): run.exe route8 [iters]
+static int route8_test(int iters) {
+    constexpr int OP_ROUTER8 = 11, OP_TOPK8 = 12, K = 2304, E = 128, NCH = 16;
+    const size_t RH = (size_t)(X_OFF + 2 * 8 * K * 2 + UNIT - 1) / UNIT * UNIT, TKO = RH, RES = TKO + 2 * UNIT;
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(RES + 3 * Y_UNIT * 4);
+    buffer<uint8_t> wt = app.create_bo_buffer<uint8_t>((size_t)NCH * 9 * UNIT);
+    memset(io.data(), 0, io.size());
+    memset(wt.data(), 0, wt.size());
+    std::vector<float> W((size_t)E * K), bias(E), Wh((size_t)E * K), Wl((size_t)E * K);
+    std::vector<std::vector<float>> Xh(8, std::vector<float>(K)), Xl(8, std::vector<float>(K));
+    for (auto& v : W) v = (float)(0.03 * nrand());
+    for (auto& v : bias) v = (float)(0.1 * (urand() - 0.5));
+    std::vector<std::vector<float>> xv(8, std::vector<float>(K));
+    for (auto& t : xv) for (auto& v : t) v = (float)nrand();
+    if (std::getenv("R8_EXACT")) {   // W and x exactly on the bfp grid: the hi parts carry everything, the error left is the mmul's own
+        auto q = [](float* v) { uint16_t b[8]; uint8_t o[9]; for (int i = 0; i < 8; i++) b[i] = f2bf(v[i]); bfp_enc8(o, b); bfp_dec8(v, o); };
+        const char* m = std::getenv("R8_EXACT");   // "w", "x" or anything (both)
+        if (m[0] != 'x') for (size_t i = 0; i < W.size(); i += 8) q(&W[i]);
+        if (m[0] != 'w') for (auto& t : xv) for (int k = 0; k < K; k += 8) q(&t[k]);
+    }
+    for (int c = 0; c < NCH; c++)
+        for (int kt = 0; kt < K / 8; kt++)
+            for (int r = 0; r < 8; r++) {
+                uint8_t* hi = wt.data() + ((size_t)c * 9 + kt / 32) * UNIT + (kt % 32) * 144 + 9 * r;
+                float dh[8], dl[8];
+                bfp_split8(&W[(size_t)(8 * c + r) * K + 8 * kt], hi, hi + 72, dh);
+                bfp_dec8(dl, hi + 72);
+                for (int i = 0; i < 8; i++) { Wh[(size_t)(8 * c + r) * K + 8 * kt + i] = dh[i]; Wl[(size_t)(8 * c + r) * K + 8 * kt + i] = dl[i]; }
+            }
+    wt.sync_to_device();
+    ((int*)io.data())[0] = OP_ROUTER8;
+    for (int t = 0; t < 8; t++)
+        for (int kb = 0; kb < K / 8; kb++) {
+            uint16_t b[8];
+            uint8_t blk[9];
+            float dh[8];
+            for (int i = 0; i < 8; i++) b[i] = f2bf(xv[t][8 * kb + i]);
+            bfp_enc8(blk, b);
+            bfp_dec8(dh, blk);
+            // lo = x - hi; both parts are put on the bfp grid here (the values the core's conversion then keeps exactly)
+            uint16_t bl[8], gh[8], gl[8];
+            float dl[8];
+            for (int i = 0; i < 8; i++) bl[i] = f2bf(xv[t][8 * kb + i] - dh[i]);
+            uint8_t blk2[9];
+            bfp_enc8(blk2, bl);
+            bfp_dec8(dl, blk2);
+            for (int i = 0; i < 8; i++) { gh[i] = f2bf(dh[i]); gl[i] = f2bf(dl[i]); }
+            for (int i = 0; i < 8; i++) {
+                const int k = 8 * kb + i;
+                const size_t off = ((size_t)(k / 64) * 8 * 64 + (size_t)t * 64 + k % 64) * 2;
+                const uint16_t zero = 0;
+                const bool swp = std::getenv("R8_XLO") != nullptr;   // x hi in the lo slot, the hi slot zero
+                memcpy(io.data() + X_OFF + off, swp ? &zero : &gh[i], 2);
+                memcpy(io.data() + X_OFF + (size_t)8 * K * 2 + off, (swp || std::getenv("R8_DUP")) ? &gh[i] : &gl[i], 2);
+                Xh[t][k] = dh[i]; Xl[t][k] = dl[i];
+            }
+        }
+    ((int*)(io.data() + TKO))[0] = OP_TOPK8;
+    memcpy(io.data() + TKO + X_OFF, bias.data(), E * 4);
+    const uint64_t io_a = io.bo().address() + 0x80000000ull;
+    (void)io_a;
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    for (int c = 0; c < NCH; c++) {
+        const int col = c % 8, r = c / 8;
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((TKO + X_OFF + 512 + (size_t)c * Y_UNIT * 4) / 4)}, {1, 1, 1, (uint32_t)Y_UNIT}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)RH}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(c * 9 * UNIT)}, {1, 1, 1, (uint32_t)(9 * UNIT)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    // routing: the hub in mode 2, core (0, 4) = column 0 channel 1
+    seq->npu_maskwrite(HUB, 0x32038, 1, 1);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+    seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 2);
+    seq->rtp_write(HUB, HUB_START_LOCK, 1);
+    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(5), it_channel_1, {0, 0, 0, (uint32_t)(RES / 4)}, {1, 1, 1, (uint32_t)(3 * Y_UNIT)}, {0, 0, 0, 1});
+    seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)TKO}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+    seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
+    seq->cmds2seq();
+    // reference
+    std::vector<double> lg((size_t)8 * E);
+    for (int t = 0; t < 8; t++)
+        for (int e = 0; e < E; e++) {
+            double a = 0;
+            for (int k = 0; k < K; k++) a += (double)W[(size_t)e * K + k] * xv[t][k];
+            lg[(size_t)t * E + e] = a;
+        }
+    if (std::getenv("R8_XLO"))   // the reference is then W hi times x hi
+        for (int t = 0; t < 8; t++)
+            for (int e = 0; e < E; e++) {
+                double b = 0;
+                for (int k = 0; k < K; k++) b += (double)(Wh[(size_t)e * K + k] + (std::getenv("R8_XLO")[0] == '2' ? Wl[(size_t)e * K + k] : 0.0f)) * Xh[t][k];
+                lg[(size_t)t * E + e] = b;
+            }
+    double id2 = 0, ho2 = 0;   // the hi / lo scheme evaluated exactly (the decoded parts, fp64): its own error
+    for (int t = 0; t < 8; t++)
+        for (int e = 0; e < E; e++) {
+            double a = 0;
+            for (int k = 0; k < K; k++) a += (double)Wh[(size_t)e * K + k] * Xh[t][k] + (double)Wh[(size_t)e * K + k] * Xl[t][k] + (double)Wl[(size_t)e * K + k] * Xh[t][k];
+            id2 += (a - lg[(size_t)t * E + e]) * (a - lg[(size_t)t * E + e]);
+            double b = 0;
+            for (int k = 0; k < K; k++) b += (double)Wh[(size_t)e * K + k] * Xh[t][k];
+            ho2 += (b - lg[(size_t)t * E + e]) * (b - lg[(size_t)t * E + e]);
+        }
+    double us = 0;
+    int rc = 0;
+    for (int it = 0; it <= iters; it++) {
+        io.sync_to_device();
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io, wt);
+        run.start();
+        ert_cmd_state st = wait_run(run, 20000);
+        if (it > 0) us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        io.sync_from_device();
+        if (st != ERT_CMD_STATE_COMPLETED) { std::printf("run state %d\n", (int)st); return 2; }
+    }
+    // logits as the hub saw them: rebuild from the y units in io (router y of channel c at TKO + X_OFF + 512 + 384 c)
+    double le2 = 0, lr2 = 0, lr2_all = 0;
+    for (size_t i = 0; i < lg.size(); i++) lr2_all += lg[i] * lg[i];
+    for (int c = 0; c < NCH; c++) {
+        const float* y = (const float*)(io.data() + TKO + X_OFF + 512 + (size_t)c * Y_UNIT * 4);
+        for (int r = 0; r < 8; r++)
+            for (int m = 0; m < 8; m++) { if (std::getenv("R8_DUMP") && c == 0 && r < 2) std::printf("  row %d token %d: kernel %.6f ref %.6f ratio %.6f\n", r, m, y[8 * r + m], lg[(size_t)m * E + 8 * c + r], y[8 * r + m] / lg[(size_t)m * E + 8 * c + r]); const double d = y[8 * r + m] - lg[(size_t)m * E + 8 * c + r]; le2 += d * d; lr2 += lg[(size_t)m * E + 8 * c + r] * lg[(size_t)m * E + 8 * c + r]; }
+    }
+    const int32_t* ids = (const int32_t*)(io.data() + RES);
+    const float* wts = (const float*)(io.data() + RES + Y_UNIT * 4);
+    const int32_t* un = (const int32_t*)(io.data() + RES + 2 * Y_UNIT * 4);
+    const int nu = ids[64], ovf = ids[65];
+    int bad = 0;
+    double werr = 0;
+    std::vector<int> U;
+    for (int t = 0; t < 8; t++) {
+        std::vector<double> p(E), sc(E);
+        for (int e = 0; e < E; e++) { p[e] = 1.0 / (1.0 + std::exp(-lg[(size_t)t * E + e])); sc[e] = p[e] + bias[e]; }
+        std::vector<int> ord(E);
+        for (int e = 0; e < E; e++) ord[e] = e;
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+        double sum = 0;
+        for (int k = 0; k < 8; k++) sum += p[ord[k]];
+        for (int k = 0; k < 8; k++) {
+            const int id = ids[8 * t + k];
+            bool in = false;
+            for (int j = 0; j < 8; j++) in |= ord[j] == id;
+            if (!in) bad++;
+            else werr = std::max(werr, std::fabs(wts[8 * t + k] - p[id] / sum * 8.0));
+            if (std::find(U.begin(), U.end(), id) == U.end()) U.push_back(id);
+        }
+    }
+    int ubad = (int)U.size() != nu || ovf;
+    for (int s = 0; s < (int)U.size() && s < 48; s++) ubad += un[s] != U[s];
+    std::printf("route8: (ideal hi/lo scheme rel rms %.3e, hi only %.3e) logits rel rms err %.3e; top-8 id mismatches %d/64; max |w err| %.2e; union nu=%d (ref %d) overflow %d union mismatches %d; %.1f us per run\n",
+                std::sqrt(id2 / lr2_all), std::sqrt(ho2 / lr2_all), std::sqrt(le2 / lr2), bad, werr, nu, (int)U.size(), ovf, ubad, us / std::max(iters, 1));
+    return (std::sqrt(le2 / lr2) < 1e-3 && !bad && !ubad) ? rc : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
     if (mode == "proj8") return proj8_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
+    if (mode == "route8") return route8_test(argc > 2 ? std::atoi(argv[2]) : 1);
     if (mode == "moe8") return moe8_test(argc > 2 ? std::atoi(argv[2]) : 1, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
     if (mode == "proj") return proj_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 3, argc > 4 ? std::atoi(argv[4]) : 1);

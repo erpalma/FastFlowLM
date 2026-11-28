@@ -52,7 +52,7 @@ def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     y_prod = aie.lock(ct.tile, lock_id=2, init=2)
     y_cons = aie.lock(ct.tile, lock_id=3, init=0)
 
-    @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs("decode_core.o"))
+    @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs("decode_core.o" if tk is None else "decode_core_hn.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
             fn(*w, *y, sc, scp, rl if tk is None else tk, row, rl)
@@ -174,6 +174,8 @@ def design():
             def ext(name, ty):
                 return aie.external_func(name, ty, link_with=f"{name}.o") if NEW_LINK_API else aie.external_func(name, ty)
             fn = ext("decode_core", args)
+            tk_ty = np.ndarray[(TK,), np.dtype[np.int32]]
+            fn_hn = ext("decode_core_hn", [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, tk_ty, T.i32(), rl_ty])
             glue_fn = {"glue_up": ext("glue_up", glue_args(GLUE_A, GLUE_B)), "glue_dn": ext("glue_dn", glue_args(GLUE_DN_A, GLUE_DN_B))}
             hub = CT[HUB_ROW][HUB_COL]
             hub_tk = hub_core(hub)
@@ -186,9 +188,9 @@ def design():
                 aie.lock(CT[1][j].tile, lock_id=6, init=1)   # HB_C2: row 3 took the whole h
                 aie.lock(CT[1][j].tile, lock_id=7, init=1)   # HB_C3: row 4 took the whole h
                 for r in range(STREAM_ROWS):
-                    tk = None   # stage B: hub_tk if (j == HUB_COL and r == 1)
+                    tk = hub_tk if (j == HUB_COL and r == 1) else None
                     st = CT[1 + r][j]
-                    partner = stream_core(st, unit_ty, y_ty, rl_ty, fn, scb[r], scb[1 - r], tk, j + COLS * r)
+                    partner = stream_core(st, unit_ty, y_ty, rl_ty, fn if tk is None else fn_hn, scb[r], scb[1 - r], tk, j + COLS * r)
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:

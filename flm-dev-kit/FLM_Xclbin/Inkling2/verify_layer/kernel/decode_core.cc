@@ -39,7 +39,7 @@
 static constexpr int UNIT = 4736;
 static constexpr int RING = 3;
 static constexpr int X_OFF = 128;
-static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_NOP = 9, OP_EXPERT8 = 10, OP_GLUE = 16;
+static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_NOP = 9, OP_EXPERT8 = 10, OP_ROUTER8 = 11, OP_TOPK8 = 12, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
 static constexpr int GL_GO = 8, GL_DONE = 9;                       // the glue core hand-off, own locks
@@ -157,6 +157,9 @@ static void situ(bf16* __restrict h, const float* __restrict g, const float* __r
 static constexpr int P8_X = 0, P8_B2 = 27648, P8_ACC = 28544, P8_SS = 31616, P8_STG = 33664;
 static constexpr int E_X = 0, E_B2 = 20736, E_ACC = 21632, E_HB = 27776, E_L = 29568, E_GS = 41088, SC_BYTES = 44800;
 static constexpr int P8_GS = P8_ACC;   // the group sums of x (fp32, [8][K / 32]) live in acc and ss until the min tiles are built
+static constexpr int R_XH = 0, R_XL = 20736, R_STG = 41472;       // OP_ROUTER8: x hi / lo tiles, staging
+static constexpr int T_RAW = 0, T_BIAS = 6144;                    // OP_TOPK8 staging
+static constexpr int TK_IDS = 1152, TK_WTS = 1216, TK_UNION = 1280, TK_NU = 1344, TK_OVF = 1345;   // int32 words of the hub's tk buffer
 static constexpr int L_TILES = 160;    // tiles of h (8 tokens x 8 k each): 1152 real + zero padding to 1280
 
 extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1, uint8* sc, uint8* scp,
@@ -188,7 +191,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
     };
     // the 8 tokens' x (ncb column blocks; host layout [64-column chunk][token 8][64] bf16) as bfp16 tiles xt, and the
     // min tiles b2 of their 32-column group sums; gs, stg: scratch (gs: 8 x 8 ncb floats, stg: 1024 bytes)
-    auto load_x = [&](int ncb, bfp16ebs8* xt, bfp16ebs8* b2, float* gs, uint8* stg) __attribute__((noinline)) {
+    auto load_x = [&](int ncb, bfp16ebs8* xt, float* gs, uint8* stg, bool fin) __attribute__((noinline)) {
         const bfloat16 one = bfloat16(1.0f);
         const int gpr = ncb * 8;
         aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(xt);
@@ -202,11 +205,12 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
                 xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
             }
+            if (gs)
             for (int m = 0; m < 8; m++)
                 for (int hh = 0; hh < 2; hh++)
                     gs[m * gpr + 2 * c + hh] = aie::reduce_add(aie::mul(aie::load_v<32>(sg + 64 * m + 32 * hh), one).to_vector<float>());
         }
-        give();
+        if (fin) give();
     };
     // the min tiles [token][group 8] per column block from the group sums gs [8][8 ncb]
     auto build_b2 = [&](int ncb, bfp16ebs8* b2, const float* gs) __attribute__((noinline)) {
@@ -254,7 +258,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             bf16* const ss8 = (bf16*)(sc + P8_SS);
             float* const acc8 = (float*)(sc + P8_ACC);
             float* const gs = (float*)(sc + P8_GS);   // [token][group]
-            load_x(ncb, xt, b2, gs, sc + P8_STG);
+            load_x(ncb, xt, gs, sc + P8_STG, true);
             build_b2(ncb, b2, gs);
             for (int g = 0; g < ng; g++) {
                 for (int i = 0; i < 12 * 64; i += 64) aie::store_v(acc8 + i, aie::zeros<float, 64>());
@@ -276,7 +280,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             uint8* const Lp = scp + E_L;
             float* const gsL = (float*)(sc + E_GS);                // [token][40 groups of 32 columns]
             float* const gsP = (float*)(scp + E_GS);
-            load_x(9, xt, b2, acc8, (uint8*)acc8 + 2304);
+            load_x(9, xt, acc8, (uint8*)acc8 + 2304, true);
             build_b2(9, b2, acc8);
             // the peer finished reading the landing zones of the last round
             if (row == 0) _lock_acquire(HB_C3); else _down_lock_acquire(HB_C2);
@@ -325,6 +329,66 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             }
             mem_barrier();
             if (row == 0) _lock_release(HB_C2); else _down_lock_release(HB_C3);
+        } else if (op == OP_ROUTER8) {
+            // 8 router rows (all K = 2304) for the 8 tokens: x hi then x lo (bf16, OP_PROJ8's layout, after the header, padded
+            // to whole units), then 9 units of weights: per k tile of 8 the bfp16ebs8 tiles [8 rows][8 k] of the
+            // row's hi and then lo part (w = hi + lo, 32 tile pairs = 4608 bytes per unit). logit = Whi xhi + Whi xlo + Wlo xhi
+            // by mac_8x8_8x8T into one accumulator; one y unit, y[8 row + token]
+            bfp16ebs8* const xh = (bfp16ebs8*)(sc + R_XH);
+            bfp16ebs8* const xl = (bfp16ebs8*)(sc + R_XL);
+            load_x(18, xh, nullptr, sc + R_STG, true);
+            aie::accum<accfloat, 64> c = aie::zeros<accfloat, 64>(), c1 = c, c2 = c;
+            for (int u = 0; u < 9; u++) {
+                const uint8* blk = take();
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sw((const bfp16ebs8*)blk);
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sh((const bfp16ebs8*)((const uint8*)xh + 32 * 72 * u)), sl((const bfp16ebs8*)((const uint8*)xl + 32 * 72 * u));
+                for (int i = 0; i < 32; i++) {
+                    const bfp_vec ah = sw.pop(), al = sw.pop(), bh = sh.pop(), bl = sl.pop();
+                    c = mac_8x8_8x8T(ah, bh, c);
+                    c1 = mac_8x8_8x8T(ah, bl, c1);
+                    c2 = mac_8x8_8x8T(al, bh, c2);
+                }
+                give();
+            }
+            float* y = y_get();
+            aie::store_v(y, aie::add(aie::add(c.to_vector<float>(), c1.to_vector<float>()), c2.to_vector<float>()));
+            y_put();
+#ifdef HN
+        } else if (op == OP_TOPK8) {
+            // core (0, 4): bias (128 fp32) after the header, then the 16 router y units (96 floats each, logit of row r token
+            // m of channel c at [8 r + m]) as 6144 contiguous bytes; the hub routes the 8 tokens (mode 2) and the ids,
+            // weights and the union of the experts come back as 3 y units: [ids int32 8 x 8][nu][overflow], [weights 8 x 8],
+            // [union int32 48]. tk = [logits 8 x 128][bias 128][ids 64][weights 64][union 64: 48 used][nu]
+            float* const raw = (float*)(sc + T_RAW);
+            float* const bias = (float*)(sc + T_BIAS);
+            read((uint8*)bias, 512);
+            read((uint8*)raw, 6144);
+            give();
+            _up_lock_acquire(TK_PROD);
+            mem_barrier();
+            float* const tk = (float*)tkb;
+            for (int c = 0; c < 16; c++)
+                for (int r = 0; r < 8; r++)
+                    for (int m = 0; m < 8; m++) tk[128 * m + 8 * c + r] = raw[96 * c + 8 * r + m];
+            for (int i = 0; i < 128; i += 16) aie::store_v(tk + 1024 + i, aie::load_v<16>(bias + i));
+            mem_barrier();
+            _up_lock_release(TK_CONS);
+            _up_lock_acquire(TK_DONE);
+            mem_barrier();
+            float* y = y_get();
+            for (int i = 0; i < 64; i += 16) aie::store_v((int32_t*)y + i, aie::load_v<16>(tkb + TK_IDS + i));
+            ((int32_t*)y)[64] = tkb[TK_NU];
+            ((int32_t*)y)[65] = tkb[TK_OVF];
+            y_put();
+            y = y_get();
+            for (int i = 0; i < 64; i += 16) aie::store_v(y + i, aie::load_v<16>((const float*)tkb + TK_WTS + i));
+            y_put();
+            y = y_get();
+            for (int i = 0; i < 48; i += 16) aie::store_v((int32_t*)y + i, aie::load_v<16>(tkb + TK_UNION + i));
+            y_put();
+            mem_barrier();
+            _up_lock_release(TK_PROD);
+#endif
         } else if (op == OP_NOP) {
             // an expert slot with no expert this round: 96 zero y units
             give();

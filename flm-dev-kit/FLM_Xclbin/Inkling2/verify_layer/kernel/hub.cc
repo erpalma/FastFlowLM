@@ -35,7 +35,7 @@ static void trace(volatile uint32_t* tr, const int32_t* args, uint32_t v) {
 // args[16, 17], a NOP unit at that + args[19]; shim BD HDR_BD + ch), then the expert's half of gate_up (GU_BD + ch) and
 // down (DN_BD + ch); args[18] = rho, [11 .. 14] as above.
 static constexpr uint32_t HDR_BD = 10, HDR_BYTES = 8 * UNIT;
-static constexpr int TK_UNION = 1280, TK_NU = 1344;
+static constexpr int TK_IDS = 1152, TK_WTS = 1216, TK_UNION = 1280, TK_NU = 1344, TK_OVF = 1345, R_MAX = 6;   // int32 words of tk; rounds
 
 static void experts8(uint32_t* out, const int32_t* args, const int32_t* tk) {
     const uint32_t rho = (uint32_t)args[18], nu = (uint32_t)tk[TK_NU];
@@ -61,6 +61,33 @@ static void experts8(uint32_t* out, const int32_t* args, const int32_t* tk) {
         hub_ctrl::shim_bd(out, CTRL_ID[e], DN_BD + ch, dn_lo, dn_hi, id * (2 * DN_HALF) + ch * DN_HALF, DN_HALF / 4);
         hub_ctrl::shim_push(out, CTRL_ID[e], ch, DN_BD + ch);
     }
+}
+
+// Route call for 8 tokens (args[15] = 2): tk = [logits 8 x 128][bias 128] from core (0, 4); per token the sigmoid top 8 on
+// p + bias (w = p / sum * 8), ids [8][8] and weights [8][8] back, and the union of the 64 ids in first-seen order:
+// U[0 .. nu), nu <= 8 R_MAX (more: the slots beyond are dropped and the overflow word is set, the host falls back)
+static void route8(float* tk) {
+    _lock_acquire(TK_CONS);
+    __builtin_aie2p_sched_barrier();
+    alignas(aie::vector_decl_align) int32_t idx[128];   // partial_select_largest writes all 128
+    alignas(aie::vector_decl_align) float w[8];
+    int32_t* const ti = (int32_t*)tk;
+    int nu = 0;
+    ti[TK_OVF] = 0;
+    for (int t = 0; t < 8; t++) {
+        router_math::route_sigmoid_topk<128, 8>(w, idx, tk + 128 * t, tk + 1024, 8.0f);
+        for (int k = 0; k < 8; k++) {
+            ti[TK_IDS + 8 * t + k] = idx[k];
+            tk[TK_WTS + 8 * t + k] = w[k];
+            int f = 0;
+            for (int s = 0; s < nu; s++) f |= ti[TK_UNION + s] == idx[k];
+            if (!f && nu < 8 * R_MAX) ti[TK_UNION + nu++] = idx[k];
+            else if (!f) ti[TK_OVF] = 1;
+        }
+    }
+    ti[TK_NU] = nu;
+    __builtin_aie2p_sched_barrier();
+    _lock_release(TK_DONE);
 }
 
 static volatile uint32_t* g_tr;
@@ -90,6 +117,7 @@ static void moe(uint32_t* out, const int32_t* args, float* tk) {
 
 extern "C" void hub(uint32_t* out, uint32_t* in, int32_t* args, uint32_t* tr, float* tk) {
     _lock_acquire(START);
+    if (args[15] == 2) { route8((float*)tk); return; }
     if (args[15] == 3) { experts8(out, args, (const int32_t*)tk); return; }
     if (args[15] == 1) { moe(out, args, tk); return; }
     trace(tr, args, 1);
