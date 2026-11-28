@@ -624,20 +624,33 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
     }
 #else
     if (op == OP_MIX) {
-        const int pre = a1, fl = h[2], p = h[3], S = h[4], nq = h[5], om = h[6], nn = h[7];
+        const int pre = a1, fl = h[2], p = h[3], S = h[4], nq = h[5], om = h[6], nn = h[7], row = h[8], rep = (fl & 8) ? h[9] : (fl & 16) ? 0 : 1;
         float* const cu = a + S * DM;
         float* const t = a + M_T;
         float* const sc = a + M_SC;   // [0, 8) expert weights, [8, 13) 1 / rms, [16, 32) mix weights
         read((uint8*)a, 4 * S * DM);
-        if (pre == 1) {
-            read((uint8*)t, 4 * Y_UNIT);
-            for (int e = 0; e < 8; e++) sc[e] = t[8 + e];
-            alignas(aie::vector_decl_align) bf16 wh[16], wl[16];
-            split_scalars(wh, wl, sc);
+        if (pre & 1) {   // 1: the top-k unit then 16 expert units; 3 (batched verify, row h[8]): ids, weights, union units then (half, union slot) experts
+            float* const w = t + 384;   // units [0, 288), slot weights [288, 336), their bf16 hi, lo [336, 384)
+            const int n3 = pre == 3 ? 48 : 8;
+            read((uint8*)w, (pre == 3 ? 3 : 1) * 4 * Y_UNIT);
+            float* const sw = w + 288;
+            for (int s = 0; s < n3; s++) {
+                float x = w[8 + s];
+                if (pre == 3) {
+                    const int* ids = (const int*)w;
+                    x = 0.0f;
+                    const int u = s < ids[64] ? ids[2 * Y_UNIT + s] : -1;
+                    for (int k = 0; k < 8; k++) if (ids[8 * row + k] == u) x = w[Y_UNIT + 8 * row + k];
+                }
+                sw[s] = x;
+            }
+            bf16* const wh = (bf16*)(w + 336);
+            for (int g = 0; g < 48; g += 16) split_scalars(wh + g, wh + 48 + g, sw + g);
             for (int c = 0; c < DM; c += 16) aie::store_v(cu + c, aie::zeros<float, 16>());
-            for (int s = 0; s < 16; s++) {
-                float* o = cu + (s >> 3) * 1152;
-                for (int u = 0; u < 12; u += 4, o += 4 * Y_UNIT) axpy32(o, view(t, 16 * Y_UNIT), wh[s & 7], wl[s & 7], 4 * Y_UNIT);
+            for (int s = 0; s < 2 * n3; s++) {
+                float* o = cu + (s >= n3) * 1152;
+                const int sl = s >= n3 ? s - n3 : s;
+                for (int u = 0; u < 12; u += 4, o += 4 * Y_UNIT) axpy32(o, view(t, 16 * Y_UNIT), wh[sl], wh[48 + sl], 4 * Y_UNIT);
             }
         } else {
             read((uint8*)cu, 4 * DM);
@@ -647,8 +660,8 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
                     for (int k = 0; k < Y_UNIT; k += 16) aie::store_v(cu + c + k, aie::add(aie::load_v<16>(cu + c + k), aie::load_v<16>(t + k)));
                 }
         }
+        if (fl & 9) for (int r = 0; r < rep; r++) write(cu, DM);   // the ring row, rep times (the batched verify's pre-pass: fl 8; rep 0: none)
         if (fl & 1) {
-            write(cu, DM);
             const int r0 = 4 * Y_UNIT + ((p - 3) & 3) * Y_UNIT, r1 = 4 * Y_UNIT + ((p - 2) & 3) * Y_UNIT, r2 = 4 * Y_UNIT + ((p - 1) & 3) * Y_UNIT;
             for (int c = 0; c < DM; c += Y_UNIT) {
                 conv32(cu + c, view(t, 8 * 4 * Y_UNIT), r0, r1, r2);

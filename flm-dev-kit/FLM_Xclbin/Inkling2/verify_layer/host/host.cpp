@@ -2343,9 +2343,139 @@ static int route8_test(int iters) {
     return (std::sqrt(le2 / lr2) < 1e-3 && !bad && !ubad) ? rc : 1;
 }
 
+// The batched verify's mix kernel modes on glue_dn columns 1..3 of one run:
+//   col 1: pre 3 (row t = 5): states, the top-k units (ids, weights, union), 2 x 48 slots x 12 expert y units -> cur (fl 4), vs fp64
+//   col 2: fl 8 ring-only, rep 4: the prefix cur written 4 times (bit exact copies)
+//   col 3: fl 1 | 4 | 16: the conv mix without writing the ring row (output = cur only), vs mix_reference
+// run.exe mixp [iters]
+static int mixp_test(int iters) {
+    constexpr int OP_MIX = 18, DM = 2304, CH = 24, NU = 40, ROW = 5;
+    const size_t IO = 1 << 20, H0 = 0, S0 = 8192, O0 = 786432;
+    const int p = 7;
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(IO * 3);
+    memset(io.data(), 0, IO * 3);
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0, 1);
+    struct cs_t { int pre, fl, S, rep; size_t SB, PB, CB, BB, P0, B0; int n_out, n_ring; } cs[3];
+    cs[0] = {3, 4, 3, 0, 0, 0, 0, 0, 0, 0, CH, 0};
+    cs[1] = {0, 8, 0, 4, 0, 0, 0, 0, 0, 0, 4 * CH, 0};
+    cs[2] = {0, 1 | 4 | 16, 0, 0, 0, 0, 0, 0, 0, 0, CH, 0};
+    std::vector<int> ids(64), un(NU);
+    std::vector<float> wts(64);
+    for (int s = 0; s < NU; s++) un[s] = (s * 3 + 1) % 128;
+    for (int t = 0; t < 8; t++) {
+        std::vector<int> pick(NU);
+        for (int s = 0; s < NU; s++) pick[s] = s;
+        std::shuffle(pick.begin(), pick.end(), rng);
+        for (int k = 0; k < 8; k++) { ids[8 * t + k] = un[pick[k]]; wts[8 * t + k] = 0.2f + 0.15f * k + 0.01f * t; }
+    }
+    std::vector<uint8_t> in0[3];
+    std::vector<float> ey((size_t)2 * 48 * 12 * Y_UNIT), st3(3 * DM), pre_cur(DM), blk;
+    for (int i = 0; i < 3; i++) {
+        cs_t& c = cs[i];
+        c.SB = (size_t)c.S * DM * 4;
+        c.PB = i == 0 ? (size_t)(3 + 2 * 48 * 12) * Y_UNIT * 4 : (size_t)DM * 4;
+        c.CB = (c.fl & 1) ? (size_t)CH * 8 * Y_UNIT * 4 : 0;
+        const size_t total = X_OFF + c.SB + c.PB + c.CB, padded = (total + UNIT - 1) / UNIT * UNIT;
+        c.BB = c.CB + (padded - total);
+        c.P0 = S0 + (c.SB + 4095) / 4096 * 4096;
+        c.B0 = c.P0 + (c.PB + 4095) / 4096 * 4096;
+        uint8_t* base = io.data() + i * IO;
+        int* h = (int*)(base + H0);
+        h[0] = OP_MIX; h[1] = c.pre; h[2] = c.fl; h[3] = p; h[4] = c.S; h[5] = 0; h[6] = 0; h[7] = 0; h[8] = ROW; h[9] = c.rep;
+        auto F = [&](size_t off) { return (float*)(base + off); };
+        for (size_t k = 0; k < c.SB / 4; k++) F(S0)[k] = nd(rng);
+        if (i == 0) {
+            memcpy(st3.data(), F(S0), c.SB);
+            int* pi = (int*)F(c.P0);
+            for (int k = 0; k < 64; k++) { pi[k] = ids[k]; F(c.P0)[Y_UNIT + k] = wts[k]; }
+            pi[64] = NU; pi[65] = 0;
+            for (int s = 0; s < 48; s++) pi[2 * Y_UNIT + s] = s < NU ? un[s] : 77;
+            for (size_t k = 0; k < ey.size(); k++) F(c.P0)[3 * Y_UNIT + k] = ey[k] = nd(rng);
+        } else {
+            for (int k = 0; k < DM; k++) F(c.P0)[k] = nd(rng);
+            memcpy(pre_cur.data(), F(c.P0), DM * 4);
+            for (size_t k = 0; k < c.CB / 4; k++) F(c.B0)[k] = 0.3f * nd(rng);
+        }
+        in0[i].assign(base, base + O0);
+        for (size_t k = O0; k < IO; k += 4) *(float*)(base + k) = -1.0f;
+    }
+    io.sync_to_device();
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    const npu_it_channel ch = it_channel_1;
+    for (int i = 0; i < 3; i++) {
+        const cs_t& c = cs[i];
+        const int col = 1 + i;
+        const size_t rb = (size_t)i * IO;
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(5), ch, {0, 0, 0, (uint32_t)((rb + O0) / 4)}, {1, 1, 1, (uint32_t)(c.n_out * Y_UNIT)}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(0), ch, {0, 0, 0, (uint32_t)(rb + H0)}, {1, 1, 1, (uint32_t)X_OFF}, {0, 0, 0, 1});
+        if (c.S) seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(1), ch, {0, 0, 0, (uint32_t)(rb + S0)}, {1, 1, 1, (uint32_t)c.SB}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2), ch, {0, 0, 0, (uint32_t)(rb + c.P0)}, {1, 1, 1, (uint32_t)c.PB}, {0, 0, 0, 1});
+        if (c.BB) seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(3), ch, {0, 0, 0, (uint32_t)(rb + c.B0)}, {1, 1, 1, (uint32_t)c.BB}, {0, 0, 0, 1});
+    }
+    for (int i = 0; i < 3; i++) seq->npu_dma_wait(IT[1 + i], S2MM, ch);
+    seq->cmds2seq();
+    double us = 0;
+    for (int it = 0; it <= iters; it++) {
+        if (it) {
+            for (int i = 0; i < 3; i++) memcpy(io.data() + i * IO, in0[i].data(), O0);
+            io.sync_to_device();
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io);
+        run.start();
+        ert_cmd_state st = wait_run(run, 5000);
+        if (it > 0) us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        if (st != ERT_CMD_STATE_COMPLETED) { std::printf("run state %d\n", (int)st); return 2; }
+    }
+    io.sync_from_device();
+    bool ok = true;
+    {   // pre 3
+        std::vector<double> ref(DM, 0.0);
+        for (int k = 0; k < 8; k++) {
+            int s = 0;
+            while (un[s] != ids[8 * ROW + k]) s++;
+            for (int hf = 0; hf < 2; hf++)
+                for (int j = 0; j < 1152; j++) ref[hf * 1152 + j] += (double)wts[8 * ROW + k] * ey[((size_t)hf * 48 + s) * 1152 + j];
+        }
+        const float* O = (const float*)(io.data() + O0);
+        const double e = rel_rms(ref.data(), [&](int c) { return (double)O[c]; }, DM);
+        std::printf("mixp pre 3 (row %d): rel rms %.3e\n", ROW, e);
+        ok &= e < 1e-4;
+    }
+    {   // ring only
+        const float* O = (const float*)(io.data() + IO + O0);
+        int bad = 0;
+        std::vector<float> c1(DM);
+        memcpy(c1.data(), in0[1].data() + cs[1].P0, DM * 4);
+        for (int r = 0; r < 4; r++) for (int c = 0; c < DM; c++) bad += O[(size_t)r * DM + c] != c1[c];
+        std::printf("mixp ring-only x4: %d mismatches\n", bad);
+        ok &= bad == 0;
+    }
+    {   // conv without the ring write
+        const mix_cfg C = {0, 1 | 4, 0, 0, 0, 0};
+        const float* in = (const float*)in0[2].data();
+        std::vector<double> raw, cur;
+        std::vector<std::vector<double>> outs;
+        mix_reference(C, p, in + S0 / 4, in + cs[2].P0 / 4, in + cs[2].B0 / 4, raw, cur, outs);
+        const float* O = (const float*)(io.data() + 2 * IO + O0);
+        const double e = rel_rms(cur.data(), [&](int c) { return (double)O[c]; }, DM);
+        std::printf("mixp conv fl 16: rel rms %.3e, next word %.1f (-1 = no ring write)\n", e, O[CH * Y_UNIT]);
+        ok &= e < 1e-4;
+    }
+    std::printf("mixp %.1f us per run %s\n", us / std::max(iters, 1), ok ? "PASSED" : "FAILED");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
     if (mode == "proj8") return proj8_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
+    if (mode == "mixp") return mixp_test(argc > 2 ? std::atoi(argv[2]) : 3);
     if (mode == "route8") return route8_test(argc > 2 ? std::atoi(argv[2]) : 1);
     if (mode == "moe8") return moe8_test(argc > 2 ? std::atoi(argv[2]) : 1, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
