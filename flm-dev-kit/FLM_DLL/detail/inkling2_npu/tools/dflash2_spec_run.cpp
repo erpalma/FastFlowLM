@@ -24,6 +24,7 @@
 #include "../inkling2_host.hpp"
 #include "nlohmann/json.hpp"
 #include "speculate/dflash2_draft.hpp"
+#include "speculate/dflash2_lmhead.hpp"
 #include "speculate/dflash2_matmul.hpp"
 
 using namespace inkling2_host;
@@ -41,11 +42,16 @@ static std::vector<T> read_bin(const std::string& path) {
 }
 
 /// DFLASH2_NPU=<verify.xclbin>: the drafter's matrix products on the NPU
+static npu_xclbin_manager* npu_mgr() {
+    static npu_xclbin_manager* m = new npu_xclbin_manager(npu_device::device_npu2, new xrt::device(0), false);
+    return m;
+}
+
 static std::unique_ptr<dflash2::npu_matmul> attach_npu(dflash2::drafter& dr) {
     const char* x = std::getenv("DFLASH2_NPU");
     if (!x || !x[0]) return nullptr;
     auto t = clk::now();
-    auto mm = std::make_unique<dflash2::npu_matmul>(new npu_xclbin_manager(npu_device::device_npu2, new xrt::device(0), false), x);
+    auto mm = std::make_unique<dflash2::npu_matmul>(npu_mgr(), x);
     dr.set_backend(mm.get());
     std::printf("drafter matrix products on the NPU (%s), set up %.2f s\n", x, since(t));
     return mm;
@@ -173,7 +179,25 @@ static int spec(int argc, char** argv) {
     // ---- speculation
     std::vector<float> mask_emb(D), anchor_emb(D);
     embed_token(m.w(), 200056, mask_emb.data());
-    auto lmf = [&](const float* hn, int T, float* out) { lm_head_raw(m.w(), hn, T, out); };
+    std::unique_ptr<dflash2::npu_lm_head8> lmh;
+    if (const char* x = std::getenv("DFLASH2_LMH"); x && x[0]) {
+        t = clk::now();
+        lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), x, m.w().lm_head);
+        std::printf("target lm_head on the NPU, 8 rows per pass (%s), set up %.2f s\n", x, since(t));
+    }
+    auto lmf = [&](const float* hn, int T, float* out) {
+        if (lmh) lmh->run(hn, T, out, VOCAB);
+        else lm_head_raw(m.w(), hn, T, out);
+        if (lmh && std::getenv("LMHCHK")) {
+            std::vector<float> ref((size_t)T * VOCAB);
+            lm_head_raw(m.w(), hn, T, ref.data());
+            for (int r = 0; r < T; r++) {
+                double e = 0, n = 0;
+                for (int i = 0; i < VOCAB; i++) { const double d = out[(size_t)r * VOCAB + i] - ref[(size_t)r * VOCAB + i]; e += d * d; n += (double)ref[(size_t)r * VOCAB + i] * ref[(size_t)r * VOCAB + i]; }
+                std::printf("  lmh row %d: rel rms %.3e, argmax npu %d host %d\n", r, std::sqrt(e / n), argmax(out + (size_t)r * VOCAB, VOCAB), argmax(ref.data() + (size_t)r * VOCAB, VOCAB));
+            }
+        }
+    };
     std::vector<int> out;
     int tok = plain[0];   // the first token comes from the prefill logits (same as plain)
     out.push_back(tok);
@@ -232,6 +256,8 @@ static int spec(int argc, char** argv) {
                 diff < 0 ? "" : (" (first diff at " + std::to_string(diff) + ")").c_str());
     std::printf("  per cycle: extend %.1f ms, draft %.0f ms, verify(8, host sequential) %.0f ms\n", 1e3 * t_ext / lens.size(),
                 1e3 * t_draft / lens.size(), 1e3 * t_ver / lens.size());
+    if (npu) std::printf("  npu matmul: %lld runs, %.1f ms/cycle (prep %.1f, seq %.1f, dev %.1f), attention %.1f ms/cycle\n", npu->runs(), npu->seconds() * 1e3 / lens.size(), npu->seconds_prep() * 1e3 / lens.size(), npu->seconds_seq() * 1e3 / lens.size(), npu->seconds_dev() * 1e3 / lens.size(), npu->seconds_attn() * 1e3 / lens.size());
+    if (lmh) std::printf("  npu lm_head8: %lld runs, %.2f ms/run (dev %.2f), %.1f GB/s\n", lmh->runs(), 1e3 * lmh->seconds() / lmh->runs(), 1e3 * lmh->seconds_dev() / lmh->runs(), lmh->weight_bytes() / 1e9 / lmh->seconds_dev());
     // for the stream's own continuation (P onward), how often the plain output equals the stream
     int eq = 0, tot = std::min<int>(n_new, (int)stream.size() - P);
     for (int i = 0; i < tot; i++) eq += plain[i] == stream[P + i];
