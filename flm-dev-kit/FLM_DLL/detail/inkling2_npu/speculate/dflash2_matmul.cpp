@@ -20,6 +20,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <omp.h>
+
 namespace dflash2 {
 namespace {
 constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
@@ -67,6 +69,8 @@ struct matrix {
     size_t off = 0;           // in the weights BO (bytes)
     size_t ch_bytes = 0;      // per channel
     size_t y_units = 0;       // per channel (y units of YU floats)
+    long long runs = 0;
+    double dev = 0, prep = 0, bytes = 0;
 };
 }  // namespace
 
@@ -89,10 +93,14 @@ struct npu_matmul::impl {
     std::vector<uint8_t> a_dirty;            // [layer][channel][unit]
     std::vector<uint8_t> a_gdirty;           // [layer][slot / 8]
     double t_attn = 0;
+    long long n_attn = 0;
 };
 
 npu_matmul::npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin) : p_(new impl) {
     p_->npu = npu;
+    // with XRT active, OpenMP teams wider than the 16 physical cores' worth of fast threads oversubscribe the host side of
+    // the runs (host attention / selector 5-20x slower at 32 threads): keep the teams at 16 at most
+    if (omp_get_max_threads() > 16) omp_set_num_threads(16);
     p_->am = npu->register_xclbin(xclbin);
     p_->app = p_->am->create_app();
 }
@@ -102,6 +110,13 @@ long long npu_matmul::runs() const { return p_->nruns; }
 double npu_matmul::seconds_prep() const { return p_->t_pre; }
 double npu_matmul::seconds_seq() const { return p_->t_seq; }
 double npu_matmul::seconds_dev() const { return p_->t_dev; }
+npu_matmul::matrix_stats npu_matmul::stats(int id) const {
+    const matrix& m = p_->m.at(id);
+    return {m.runs, m.dev, m.prep, m.bytes, m.N, m.K};
+}
+int npu_matmul::matrices() const { return (int)p_->m.size(); }
+long long npu_matmul::attn_runs() const { return p_->n_attn; }
+double npu_matmul::attn_run_bytes() const { return (double)NCH * A_CU * UNIT; }
 double npu_matmul::seconds_attn() const { return p_->t_attn; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
 
@@ -293,12 +308,13 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
                     o[n] = w0 * y0[u] + w1 * y1[u];
                 }
             }
+    s.n_attn++;
     s.t_attn += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     impl& s = *p_;
-    const matrix& mx = s.m.at(id);
+    matrix& mx = s.m.at(id);
     if (T < 1 || T > 8) throw std::runtime_error("dflash2 npu: T must be 1 .. 8");
     const auto t0 = std::chrono::steady_clock::now();
     // x -> [64-column chunk][token 8][64] bf16 in every channel's header of every slice
@@ -333,6 +349,10 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     s.t_pre += std::chrono::duration<double>(t1 - t0).count();
     s.t_seq += std::chrono::duration<double>(t2 - t1).count();
     s.t_dev += std::chrono::duration<double>(t3 - t2).count();
+    mx.dev += std::chrono::duration<double>(t3 - t2).count();
+    mx.prep += std::chrono::duration<double>(t1 - t0).count();
+    mx.runs++;
+    mx.bytes += (double)mx.ch_bytes * NCH;
     const float* y = (const float*)s.io.data();
     for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
     for (int c = 0; c < NCH; c++)

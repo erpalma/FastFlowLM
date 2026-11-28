@@ -32,7 +32,13 @@ public:
     void attn_store(int layer, int pos, const float* k, const float* v) override;
     void attn_flush() override;
     void attn_ctx(int layer, const float* Q, int T, float qscale, int a, int base, float* m, float* l, float* O) override;
-    double seconds_attn() const;   //!< attn_ctx(): wall seconds
+    /// \brief per matrix (add() order): runs, device seconds, host prep seconds, bytes of weights streamed
+    struct matrix_stats { long long runs = 0; double dev = 0, prep = 0, bytes = 0; int N = 0, K = 0; };
+    matrix_stats stats(int id) const;
+    int matrices() const;
+    double seconds_attn() const;
+    long long attn_runs() const;
+    double attn_run_bytes() const;   //!< bytes of K / V^T units streamed by one attn_ctx() run   //!< attn_ctx(): wall seconds
     /// \brief runs, wall seconds in them (all of run()), and the bytes of weights streamed
     double seconds() const;
     double seconds_prep() const;   //!< x conversion + sync

@@ -206,6 +206,8 @@ static int spec(int argc, char** argv) {
     std::vector<float> convs(cf * 9);
     std::vector<float> vlog((size_t)8 * VOCAB);
     double t_ext = 0, t_draft = 0, t_ver = 0;
+    dflash2::drafter::phases ph_sum;
+    double t_lm_cb = 0;
     std::vector<int> lens;
     std::vector<float> cur_logits(VOCAB);
     t = clk::now();
@@ -226,6 +228,7 @@ static int spec(int argc, char** argv) {
         blk[0] = tok;
         dr.draft(pos, tok, anchor_emb.data(), mask_emb.data(), lmf, blk + 1);
         t_draft += since(t0);
+        { const auto& ph = dr.last_phases(); ph_sum.dyn += ph.dyn; ph_sum.attn += ph.attn; ph_sum.mm += ph.mm; ph_sum.elem += ph.elem; ph_sum.lm += ph.lm; ph_sum.sel += ph.sel; }
         t0 = clk::now();
         for (int i = 0; i < 8; i++) {
             m.save_conv(convs.data() + cf * i);
@@ -258,6 +261,36 @@ static int spec(int argc, char** argv) {
                 1e3 * t_draft / lens.size(), 1e3 * t_ver / lens.size());
     if (npu) std::printf("  npu matmul: %lld runs, %.1f ms/cycle (prep %.1f, seq %.1f, dev %.1f), attention %.1f ms/cycle\n", npu->runs(), npu->seconds() * 1e3 / lens.size(), npu->seconds_prep() * 1e3 / lens.size(), npu->seconds_seq() * 1e3 / lens.size(), npu->seconds_dev() * 1e3 / lens.size(), npu->seconds_attn() * 1e3 / lens.size());
     if (lmh) std::printf("  npu lm_head8: %lld runs, %.2f ms/run (dev %.2f), %.1f GB/s\n", lmh->runs(), 1e3 * lmh->seconds() / lmh->runs(), 1e3 * lmh->seconds_dev() / lmh->runs(), lmh->weight_bytes() / 1e9 / lmh->seconds_dev());
+    if (npu) {
+        // one-cycle drafter table: the NPU engines per matrix class (draft runs), then the host parts
+        const double nc = (double)lens.size();
+        struct row { const char* name; double ms, mb, runs; };
+        std::vector<row> rows;
+        const int NLAY = 5;
+        const char* cls[6] = {"qkv (Q8..bfp16 6144x2304)", "o proj (2304x4096)", "gate+up (13824x2304)", "down (2304x6912)", "attn conv kernel proj (576x2304)", "mlp conv kernel proj (576x2304)"};
+        double dev_mm = 0;
+        for (int c = 0; c < 6; c++) {
+            row r{cls[c], 0, 0, 0};
+            for (int l = 0; l < NLAY; l++) { const auto st = npu->stats(6 * l + c); r.ms += st.dev * 1e3; r.mb += st.bytes / 1e6; r.runs += st.runs; }
+            r.ms /= nc; r.mb /= nc; r.runs /= nc;
+            dev_mm += r.ms;
+            rows.push_back(r);
+        }
+        { const auto a = npu->stats(6 * NLAY), b = npu->stats(6 * NLAY + 1); rows.push_back({"extend: fc + kv (context)", (a.dev + b.dev) * 1e3 / nc, (a.bytes + b.bytes) / 1e6 / nc, (double)(a.runs + b.runs) / nc}); }
+        rows.push_back({"attention (K, V^T ring)", npu->seconds_attn() * 1e3 / nc, npu->attn_runs() * npu->attn_run_bytes() / 1e6 / nc, (double)npu->attn_runs() / nc});
+        if (lmh) rows.push_back({"target lm_head, 8 rows (Q8_0)", 1e3 * lmh->seconds_dev() / nc, lmh->weight_bytes() / 1e6 / nc, (double)lmh->runs() / nc});
+        double tot_dev = 0;
+        for (auto& r : rows) tot_dev += r.ms;
+        const double host_prep = (npu->seconds_prep() + npu->seconds_seq()) * 1e3 / nc;
+        const double lm_host = lmh ? 0 : ph_sum.lm * 1e3 / nc;
+        const double total = (t_draft + t_ext) * 1e3 / nc;
+        std::printf("\none cycle (draft + extend, mean of %zu), NPU engines:\n  %-36s %8s %6s %9s %5s\n", lens.size(), "engine", "ms", "%", "GB/s", "runs");
+        for (auto& r : rows) std::printf("  %-36s %8.2f %5.1f%% %9.1f %5.1f\n", r.name, r.ms, 100 * r.ms / total, r.mb / r.ms, r.runs);
+        const double host_other = total - tot_dev;
+        std::printf("  NPU engines total %.2f ms; host side %.2f ms (run prep/sequence %.2f, attention merge + norm/rope %.2f, selector %.2f, elementwise + convs %.2f, other %.2f); cycle %.2f ms\n",
+                    tot_dev, host_other, host_prep, std::max(0.0, ph_sum.attn * 1e3 / nc - npu->seconds_attn() * 1e3 / nc), ph_sum.sel * 1e3 / nc, ph_sum.elem * 1e3 / nc,
+                    host_other - host_prep - std::max(0.0, ph_sum.attn * 1e3 / nc - npu->seconds_attn() * 1e3 / nc) - ph_sum.sel * 1e3 / nc - ph_sum.elem * 1e3 / nc - lm_host, total);
+    }
     // for the stream's own continuation (P onward), how often the plain output equals the stream
     int eq = 0, tot = std::min<int>(n_new, (int)stream.size() - P);
     for (int i = 0; i < tot; i++) eq += plain[i] == stream[P + i];
