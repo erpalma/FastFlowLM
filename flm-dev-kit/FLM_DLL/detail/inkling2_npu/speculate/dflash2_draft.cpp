@@ -99,8 +99,9 @@ struct drafter::impl {
     int base = 0;
     drafter::phases ph;
     matmul_backend* be = nullptr;
-    struct ids { int qkv, o, gu, down; };
+    struct ids { int qkv, o, gu, down, adyn, mdyn; };
     std::vector<ids> bid;
+    std::vector<std::vector<uint8_t>> kpb;   // bfp16ebs8 copies of the kernel projections [2 per layer][576][D/8][9]
     int fc_id = -1, kv_id = -1;
     std::vector<float> hn;      // [8][D]
     std::vector<float> rope_cos, rope_sin;   // [HD/2] inverse frequencies
@@ -189,11 +190,33 @@ void drafter::load(const std::string& path) {
     s.filled = s.base = 0;
 }
 
+/// bf16-valued floats [N][K] -> bfp16ebs8 blocks (exponent byte = the max's biased exponent, 8 int8 mantissas, value = q 2^(e-133))
+static std::vector<uint8_t> to_blocks(const float* w, size_t n) {
+    std::vector<uint8_t> o(n / 8 * 9);
+    for (size_t b = 0; b < n / 8; b++) {
+        float mx = 0;
+        for (int i = 0; i < 8; i++) mx = std::max(mx, std::fabs(w[b * 8 + i]));
+        uint32_t bits;
+        std::memcpy(&bits, &mx, 4);
+        const int e = (int)((bits >> 23) & 0xff);
+        uint8_t* d = &o[b * 9];
+        if (mx == 0 || e < 6) { std::memset(d, 0, 9); continue; }
+        d[0] = (uint8_t)e;
+        const float inv = std::ldexp(1.0f, 133 - e);
+        for (int i = 0; i < 8; i++) {
+            const int q = (int)std::nearbyint(w[b * 8 + i] * inv);
+            d[1 + i] = (uint8_t)(int8_t)std::max(-127, std::min(127, q));
+        }
+    }
+    return o;
+}
+
 void drafter::set_backend(matmul_backend* mm) {
     impl& s = *p_;
     s.be = mm;
     if (!mm) return;
     s.bid.clear();
+    s.kpb.clear();
     std::vector<mm_part> kv;
     for (int l = 0; l < NL; l++) {
         const layer& y = s.L[l];
@@ -202,6 +225,10 @@ void drafter::set_backend(matmul_backend* mm) {
         i.o = mm->add({{y.o.data, D}}, QD);
         i.gu = mm->add({{y.gate.data, FF}, {y.up.data, FF}}, D);
         i.down = mm->add({{y.down.data, D}}, FF);
+        s.kpb.push_back(to_blocks(y.a_kp.data(), (size_t)576 * D));
+        s.kpb.push_back(to_blocks(y.m_kp.data(), (size_t)576 * D));
+        i.adyn = mm->add({{s.kpb[2 * l].data(), 576}}, D);
+        i.mdyn = mm->add({{s.kpb[2 * l + 1].data(), 576}}, D);
         s.bid.push_back(i);
         kv.push_back({y.k.data, KVD});
         kv.push_back({y.v.data, KVD});
@@ -225,7 +252,7 @@ void drafter::extend(int pos0, int n, const float* taps) {
         n = CAP - BLOCK;
         s.base = pos0;
     }
-    if (s.be && n <= 16) {   // the NPU takes 8 rows at a time
+    if (s.be) {   // the NPU takes 8 rows at a time
         std::vector<float> th((size_t)8 * D), kv((size_t)8 * NL * 2 * KVD);
         for (int c0 = 0; c0 < n; c0 += 8) {
             const int m = std::min(8, n - c0);
@@ -292,8 +319,10 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         // ---- attention
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
         auto t0 = now();
-        for (int t = 0; t < T; t++)
-            for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.a_kp[(size_t)j * D], D);
+        if (s.be) s.be->run(s.bid[l].adyn, x.data(), T, dyn.data(), 576);
+        else
+            for (int t = 0; t < T; t++)
+                for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.a_kp[(size_t)j * D], D);
         add(s.ph.dyn, t0);
         // dyn row: [s 2][o 2][NG]; s = 0: input conv, 1: output conv. conv() wants [T][2 o][NG] per s
         std::vector<float> d0((size_t)T * 2 * NG), d1((size_t)T * 2 * NG);
@@ -361,8 +390,10 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         // ---- MLP
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
         t0 = now();
-        for (int t = 0; t < T; t++)
-            for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.m_kp[(size_t)j * D], D);
+        if (s.be) s.be->run(s.bid[l].mdyn, x.data(), T, dyn.data(), 576);
+        else
+            for (int t = 0; t < T; t++)
+                for (int j = 0; j < 576; j++) dyn[(size_t)t * 576 + j] = dot(&x[(size_t)t * D], &L.m_kp[(size_t)j * D], D);
         add(s.ph.dyn, t0);
         for (int t = 0; t < T; t++) {
             std::memcpy(&d0[(size_t)t * 2 * NG], &dyn[(size_t)t * 576], 2 * NG * sizeof(float));

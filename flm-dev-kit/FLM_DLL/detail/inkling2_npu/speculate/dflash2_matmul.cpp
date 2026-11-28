@@ -61,6 +61,7 @@ struct npu_matmul::impl {
     buffer<uint8_t> io, wt;
     size_t wt_bytes = 0, io_bytes = 0;
     bool committed = false;
+    double t_pre = 0, t_seq = 0, t_dev = 0;
     double secs = 0, wbytes = 0;
     long long nruns = 0;
 };
@@ -73,6 +74,9 @@ npu_matmul::npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin) : p_(
 npu_matmul::~npu_matmul() = default;
 double npu_matmul::seconds() const { return p_->secs; }
 long long npu_matmul::runs() const { return p_->nruns; }
+double npu_matmul::seconds_prep() const { return p_->t_pre; }
+double npu_matmul::seconds_seq() const { return p_->t_seq; }
+double npu_matmul::seconds_dev() const { return p_->t_dev; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
 
 int npu_matmul::add(const std::vector<part>& parts, int K) {
@@ -152,6 +156,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
             s.wt.sync_range_to_device_exact(at, xs.size() * 2);
         }
     }
+    const auto t1 = std::chrono::steady_clock::now();
     npu_sequence* seq = s.app.seq();
     seq->clear_cmds();
     for (int c = 0; c < NCH; c++) {
@@ -161,11 +166,16 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     }
     for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
     seq->cmds2seq();
+    const auto t2 = std::chrono::steady_clock::now();
     xrt::run run = s.app.create_run(s.io, s.wt);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: run did not complete");
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
     // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices
+    const auto t3 = std::chrono::steady_clock::now();
+    s.t_pre += std::chrono::duration<double>(t1 - t0).count();
+    s.t_seq += std::chrono::duration<double>(t2 - t1).count();
+    s.t_dev += std::chrono::duration<double>(t3 - t2).count();
     const float* y = (const float*)s.io.data();
     for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
     for (int c = 0; c < NCH; c++)

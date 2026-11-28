@@ -29,6 +29,9 @@ public:
     void run(int id, const float* X, int T, float* Y, int ldy) override;
     /// \brief runs, wall seconds in them (all of run()), and the bytes of weights streamed
     double seconds() const;
+    double seconds_prep() const;   //!< x conversion + sync
+    double seconds_seq() const;    //!< sequence building
+    double seconds_dev() const;    //!< run on the NPU incl. wait and the sync of y
     long long runs() const;
     double weight_bytes() const;
 

@@ -80,7 +80,10 @@ static int check(int argc, char** argv) {
         const int a = std::stoi(it.key());
         const std::vector<int> want = it.value().get<std::vector<int>>();
         const int anchor = ref["ids"][a].get<int>();
-        dr.extend(dr.context_length(), a - dr.context_length(), taps.data() + (size_t)dr.context_length() * 4 * D);
+        t = clk::now();
+        const int n_ext = a - dr.context_length();
+        dr.extend(dr.context_length(), n_ext, taps.data() + (size_t)dr.context_length() * 4 * D);
+        std::printf("  extend n=%d: %.1f ms\n", n_ext, since(t) * 1e3);
         auto lmf = [&](const float* hn, int T, float* out) {
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < T * V; i++) {
@@ -113,6 +116,7 @@ static int check(int argc, char** argv) {
             for (int i = 0; i < 7; i++) std::printf("  %d: got %d want %d\n", i, got[i], want[i]);
         }
     }
+    if (npu) std::printf("npu matmul: %lld runs, %.1f ms total (prep %.1f, seq %.1f, dev %.1f), %.0f MB weights, %.1f GB/s over dev\n", npu->runs(), npu->seconds() * 1e3, npu->seconds_prep() * 1e3, npu->seconds_seq() * 1e3, npu->seconds_dev() * 1e3, npu->weight_bytes() / 1e6, npu->weight_bytes() / 1e9 / npu->seconds_dev());
     return bad ? 1 : 0;
 }
 
