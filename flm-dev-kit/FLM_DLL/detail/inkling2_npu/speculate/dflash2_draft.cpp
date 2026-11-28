@@ -458,22 +458,31 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     const auto t_lm = now();
     lm(&s.hn[D], NDRAFT, logits.data());
     add(s.ph.lm, t_lm);
-    int prev = anchor;
+    // top 16 of every row (rows in parallel; the minimum is tracked, so a scan step is one compare)
+    int cid[NDRAFT][TOPK];
+    float cval[NDRAFT][TOPK];
+#pragma omp parallel for schedule(static, 1)
     for (int j = 1; j < T; j++) {
         const float* lg = &logits[(size_t)(j - 1) * VOCAB];
-        int ids[TOPK];
-        float vals[TOPK];
-        int cnt = 0;
-        for (int v = 0; v < VOCAB; v++) {
-            if (cnt < TOPK) {
-                ids[cnt] = v; vals[cnt++] = lg[v];
-                if (cnt == TOPK) {}
-            } else {
-                int mn = 0;
+        int* ids = cid[j - 1];
+        float* vals = cval[j - 1];
+        for (int i = 0; i < TOPK; i++) { ids[i] = i; vals[i] = lg[i]; }
+        int mn = 0;
+        for (int i = 1; i < TOPK; i++) if (vals[i] < vals[mn]) mn = i;
+        float mnv = vals[mn];
+        for (int v = TOPK; v < VOCAB; v++) {
+            if (lg[v] > mnv) {
+                vals[mn] = lg[v]; ids[mn] = v;
+                mn = 0;
                 for (int i = 1; i < TOPK; i++) if (vals[i] < vals[mn]) mn = i;
-                if (lg[v] > vals[mn]) { vals[mn] = lg[v]; ids[mn] = v; }
+                mnv = vals[mn];
             }
         }
+    }
+    int prev = anchor;
+    for (int j = 1; j < T; j++) {
+        const int* ids = cid[j - 1];
+        const float* vals = cval[j - 1];
         float pw[RANK];
         const u16* pp = s.pred + (size_t)prev * RANK;
         for (int r = 0; r < RANK; r++) pw[r] = bf2f(pp[r]) * proj[(size_t)j * RANK + r];
