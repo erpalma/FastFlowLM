@@ -233,6 +233,7 @@ void drafter::set_backend(matmul_backend* mm) {
         kv.push_back({y.k.data, KVD});
         kv.push_back({y.v.data, KVD});
     }
+    mm->attn_init(NL);
     s.fc_id = mm->add({{s.fc.data, D}}, NTAP * D);
     s.kv_id = mm->add(kv, D);
     mm->commit();
@@ -267,8 +268,10 @@ void drafter::extend(int pos0, int n, const float* taps) {
                     s.rope(k, KVH, pos);
                     std::memcpy(&s.K[l][(size_t)(pos % CAP) * KVD], k, KVD * sizeof(float));
                     std::memcpy(&s.V[l][(size_t)(pos % CAP) * KVD], k + KVD, KVD * sizeof(float));
+                    s.be->attn_store(l, pos, k, k + KVD);
                 }
         }
+        s.be->attn_flush();
         s.filled = pos0 + n;
         return;
     }
@@ -352,6 +355,33 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             for (int hh = 0; hh < KVH; hh++) rms(kt + hh * HD, kt + hh * HD, L.k_norm.data(), HD);
             s.rope(kt, KVH, a + t);
         }
+        if (s.be && s.be->has_attention()) {
+            // context on the NPU (partial softmax: m, l, O), the block's own 8 keys here
+            constexpr float QS = ATTN_SCALE * 1.4426950408889634f;
+            std::vector<float> cm((size_t)T * H), cl((size_t)T * H);
+            s.be->attn_ctx(l, q.data(), T, QS, a, s.base, cm.data(), cl.data(), o.data());
+            for (int t = 0; t < T; t++)
+                for (int hh = 0; hh < H; hh++) {
+                    const int kv = hh / (H / KVH);
+                    const float* qh = &q[(size_t)t * QD + hh * HD];
+                    float sj[T], M = cm[(size_t)t * H + hh];
+                    for (int j = 0; j < T; j++) {
+                        sj[j] = QS * dot(qh, &kn[(size_t)j * KVD + kv * HD], HD);
+                        M = std::max(M, sj[j]);
+                    }
+                    const float wc = cl[(size_t)t * H + hh] > 0 ? std::exp2(cm[(size_t)t * H + hh] - M) : 0.0f;
+                    float sum = wc * cl[(size_t)t * H + hh];
+                    float* oh = &o[(size_t)t * QD + hh * HD];
+                    for (int c = 0; c < HD; c++) oh[c] *= wc;
+                    for (int j = 0; j < T; j++) {
+                        const float w = std::exp2(sj[j] - M);
+                        sum += w;
+                        const float* vv = &vn[(size_t)j * KVD + kv * HD];
+                        for (int c = 0; c < HD; c++) oh[c] += w * vv[c];
+                    }
+                    for (int c = 0; c < HD; c++) oh[c] /= sum;
+                }
+        } else
         for (int t = 0; t < T; t++) {
             const int qpos = a + t;
             const int first = std::max(s.base, qpos - WIN + 1);   // visible ctx keys: [first, a)

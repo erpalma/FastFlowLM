@@ -27,6 +27,12 @@ public:
     void commit() override;
     /// \brief Y[t][0 .. N) = W X[t] (X [T][K] fp32, T <= 8), one run. Y rows are ldy apart
     void run(int id, const float* X, int T, float* Y, int ldy) override;
+    void attn_init(int layers) override;
+    bool has_attention() const override;
+    void attn_store(int layer, int pos, const float* k, const float* v) override;
+    void attn_flush() override;
+    void attn_ctx(int layer, const float* Q, int T, float qscale, int a, int base, float* m, float* l, float* O) override;
+    double seconds_attn() const;   //!< attn_ctx(): wall seconds
     /// \brief runs, wall seconds in them (all of run()), and the bytes of weights streamed
     double seconds() const;
     double seconds_prep() const;   //!< x conversion + sync

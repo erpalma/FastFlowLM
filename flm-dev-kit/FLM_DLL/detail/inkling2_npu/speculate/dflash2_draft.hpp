@@ -34,6 +34,21 @@ public:
     virtual int add(const std::vector<mm_part>& parts, int K) = 0;   //!< before commit(); returns the matrix id
     virtual void commit() = 0;
     virtual void run(int id, const float* X, int T, float* Y, int ldy) = 0;
+
+    /// \brief the attention over the context ring (2048 slots, non-causal, bfp16 K and V^T caches on the device). Optional:
+    ///        attn_init(layers) before commit() asks for it; has_attention() says whether it will be there
+    virtual void attn_init(int layers) { (void)layers; }
+    virtual bool has_attention() const { return false; }
+    /// \brief position pos's K / V rows [KVD] (after k_norm and rope) of a layer into the ring slot pos % 2048; attn_flush()
+    ///        sends what changed
+    virtual void attn_store(int layer, int pos, const float* k, const float* v) { (void)layer; (void)pos; (void)k; (void)v; }
+    virtual void attn_flush() {}
+    /// \brief the context part of the attention of T <= 8 query rows Q[T][QD] (roped, times qscale): the keys at distance
+    ///        1 .. L_t = min(a - base, 2047 - t) before position a. m[t][H]: the max score (log2 domain), l: the sum of 2^(s - m),
+    ///        O[t][QD]: the sum of 2^(s - m) v, unnormalised; l = 0 when no key is visible
+    virtual void attn_ctx(int layer, const float* Q, int T, float qscale, int a, int base, float* m, float* l, float* O) {
+        (void)layer; (void)Q; (void)T; (void)qscale; (void)a; (void)base; (void)m; (void)l; (void)O;
+    }
 };
 
 /// \brief the target's lm_head on T final-normed rows hn[T][D]: raw (no softcap) logits[T][VOCAB]
