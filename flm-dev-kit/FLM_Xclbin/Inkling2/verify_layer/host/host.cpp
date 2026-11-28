@@ -2009,8 +2009,105 @@ static int proj8_test(int iters, int nch, int ng, int ncb, int reps) {
     return reps > 1 || worst < 5e-2 ? 0 : 1;
 }
 
+// OP_GEMMB: y = W x for 8 tokens with bfp16ebs8 weights (random exponents / mantissas), `nch` channels each np pairs of 16 rows
+// over ncb column blocks. run.exe gemmb [iters] [nch] [np] [ncb] [reps]
+static int gemmb_test(int iters, int nch, int np, int ncb, int reps) {
+    constexpr int OP_GEMMB = 11;
+    const size_t K = (size_t)ncb * 256;
+    const size_t HDR = (size_t)(X_OFF + K * 8 * 2 + UNIT - 1) / UNIT * UNIT;
+    const size_t YC = (size_t)np * 2 * Y_UNIT;   // floats per channel
+    const size_t NU = (size_t)nch * np * ncb;    // weight units
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(HDR + (size_t)nch * YC * 4);
+    buffer<uint8_t> wt = app.create_bo_buffer<uint8_t>(NU * UNIT);
+    memset(wt.data(), 0, NU * UNIT);
+    for (size_t u = 0; u < NU; u++)
+        for (int b = 0; b < 32 * 2 * 8; b++) {
+            uint8_t* blk = wt.data() + u * UNIT + (size_t)b * 9;
+            blk[0] = (uint8_t)(122 + (int)(urand() * 4));
+            for (int i = 1; i < 9; i++) blk[i] = (uint8_t)(int8_t)(int)std::lround(std::max(-127.0, std::min(127.0, 40 * nrand())));
+        }
+    wt.sync_to_device();
+    memset(io.data(), 0, io.size());
+    int* h = (int*)io.data();
+    h[0] = OP_GEMMB; h[1] = np; h[2] = ncb; h[3] = reps;
+    std::vector<std::vector<float>> xv(8, std::vector<float>(K));
+    for (int t = 0; t < 8; t++)
+        for (size_t k = 0; k < K; k++) {
+            const uint16_t b = f2bf((float)nrand());
+            xv[t][k] = bf2f(b);
+            memcpy(io.data() + X_OFF + ((k / 64) * 8 * 64 + (size_t)t * 64 + k % 64) * 2, &b, 2);
+        }
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    for (int c = 0; c < nch; c++) {
+        const int col = c % 8, r = c / 8;
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((HDR + (size_t)c * YC * 4) / 4)}, {1, 1, 1, (uint32_t)YC}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)HDR}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(c * np * ncb * UNIT)}, {1, 1, 1, (uint32_t)(np * ncb * UNIT)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < nch; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    seq->cmds2seq();
+    double us = 0, best = 1e30;
+    for (int it = 0; it <= iters; it++) {
+        for (size_t i = HDR; i < io.size(); i += 4) *(float*)(io.data() + i) = -1.0f;
+        io.sync_to_device();
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io, wt);
+        run.start();
+        ert_cmd_state st = wait_run(run, 5000);
+        const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        if (it > 0) { us += d; best = std::min(best, d); }
+        io.sync_from_device();
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::printf("run state %d; y units written per channel:", (int)st);
+            for (int c = 0; c < nch; c++) {
+                int n = 0;
+                for (size_t u = 0; u < (size_t)np * 2; u++) n += *(float*)(io.data() + HDR + ((size_t)c * YC + u * Y_UNIT) * 4) != -1.0f;
+                std::printf(" %d/%d", n, np * 2);
+            }
+            std::printf("\n");
+            return 2;
+        }
+    }
+    double err2 = 0, ref2 = 0, worst = 0;
+    for (int c = 0; c < nch; c++)
+        for (int g = 0; g < np; g++)
+            for (int half = 0; half < 2; half++) {
+                const float* y = (const float*)(io.data() + HDR) + (size_t)c * YC + ((size_t)g * 2 + half) * Y_UNIT;
+                for (int t = 0; t < 8; t++) {
+                    double e2 = 0, r2 = 0;
+                    for (int r = 0; r < 8; r++) {
+                        double ref = 0;
+                        for (int cb = 0; cb < ncb; cb++) {
+                            const uint8_t* un = wt.data() + (((size_t)c * np + g) * ncb + cb) * UNIT;
+                            for (int kt = 0; kt < 32; kt++) {
+                                const uint8_t* blk = un + kt * 144 + half * 72 + r * 9;
+                                const double sc = std::ldexp(1.0, (int)blk[0] - 133);
+                                for (int j = 0; j < 8; j++) ref += sc * (int8_t)blk[1 + j] * xv[t][cb * 256 + kt * 8 + j];
+                            }
+                        }
+                        const double d = y[8 * r + t] - ref;
+                        e2 += d * d; r2 += ref * ref;
+                        err2 += d * d; ref2 += ref * ref;
+                    }
+                    worst = std::max(worst, std::sqrt(e2 / r2));
+                }
+            }
+    const double us1 = us / std::max(iters, 1);
+    const double units = (double)np * ncb;   // per channel
+    std::printf("gemmb nch=%d np=%d ncb=%d reps=%d: rel rms err %.3e (worst %.3e); %.1f us per run (best %.1f), %.3f us per unit, %.2f GB/s\n", nch, np, ncb, reps,
+                std::sqrt(err2 / ref2), worst, us1, best, us1 / units, (double)nch * units * 4608 / us1 / 1e3);
+    return reps > 1 || worst < 5e-2 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
+    if (mode == "gemmb") return gemmb_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
     if (mode == "proj8") return proj8_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);
     if (mode == "proj") return proj_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 3, argc > 4 ? std::atoi(argv[4]) : 1);

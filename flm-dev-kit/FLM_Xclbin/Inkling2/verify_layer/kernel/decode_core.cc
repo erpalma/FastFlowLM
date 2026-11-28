@@ -26,6 +26,11 @@
 //                (y[32 b + i] as OP_GEMV_Q4K). Weights stream once; the nibbles (q is exact) and the tokens' x are bfp16ebs8
 //                (8 k per exponent), multiplied by mac_8x8_8x8T: C[row 8][token 8] per (hp, 32-column group), then
 //                acc += bf16(C) S sc; the min term (M mn . the group sums of x) is one more 8 x 8 x 8 product per block
+//   OP_GEMMB     8-token GEMM with bfp16ebs8 weights (the DFlash2 drafter): [1] np row-group pairs (16 rows each), [2] ncb column
+//                blocks (K = 256 ncb), [3] reps (bench); then the 8 tokens' x as for OP_PROJ8. Weight unit = one 16-row x 256-column
+//                slice in the layout of inkling2_bfp16.hpp ([k8 32][rows 0-7, 8-15] tiles, 4608 B, padded to the unit), units
+//                [pair][column block]. Every tile is one mac_8x8_8x8T (no dequant, the block exponents are in the data); per pair
+//                two y units (rows 0-7, 8-15) of [row 8][token 8] fp32 (the first 64 floats)
 //   OP_UP        a loop controller's up projections: [1] nk controllers; the down projection's partials P[k][h][64]
 //                (fp32, h: the x / message half) from X_OFF, padded to the unit; then channel c's units 9 nk c ..
 //                9 nk c + 9 nk - 1, unit u = 16 rows of controller u / 144 as [64 ranks][16 forget | 16 gain] bf16
@@ -39,7 +44,7 @@
 static constexpr int UNIT = 4736;
 static constexpr int RING = 4;
 static constexpr int X_OFF = 128;
-static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_GLUE = 16;
+static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_GEMMB = 11, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
 static constexpr int GL_GO = 8, GL_DONE = 9;                       // the glue core hand-off, own locks
@@ -225,6 +230,48 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     }
                     y_put();
                 }
+            }
+        } else if (op == OP_GEMMB) {
+            const int np = a1, ncb = a2, reps = h[3] > 1 ? h[3] : 1;
+            uint8* const stg = sc + P8_STG;
+            bfp16ebs8* const xt = (bfp16ebs8*)(sc + P8_X);
+            {
+                aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(xt);
+                for (int c = 0; c < ncb * 4; c++) {
+                    read(stg, 1024);
+                    const bf16* sg = (const bf16*)stg;
+                    for (int s = 0; s < 8; s++) {
+                        aie::vector<bf16, 16> v0 = aie::concat(aie::load_v<8>(sg + 8 * s), aie::load_v<8>(sg + 64 + 8 * s));
+                        aie::vector<bf16, 16> v1 = aie::concat(aie::load_v<8>(sg + 128 + 8 * s), aie::load_v<8>(sg + 192 + 8 * s));
+                        aie::vector<bf16, 16> v2 = aie::concat(aie::load_v<8>(sg + 256 + 8 * s), aie::load_v<8>(sg + 320 + 8 * s));
+                        aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
+                        xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
+                    }
+                }
+                give();
+            }
+            for (int g = 0; g < np; g++) {
+                aie::accum<accfloat, 64> p0 = aie::zeros<accfloat, 64>(), p1 = aie::zeros<accfloat, 64>();
+                for (int cb = 0; cb < ncb; cb++) {
+                    const uint8* u = take();
+                    for (int r = 0; r < reps; r++) {
+                        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8*)u);
+                        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8*)((const uint8*)xt + 32 * 72 * cb));
+#pragma clang loop unroll(full)
+                        for (int kt = 0; kt < 32; kt++) {
+                            const bfp_vec x0 = xs.pop();
+                            p0 = mac_8x8_8x8T(ws.pop(), x0, p0);
+                            p1 = mac_8x8_8x8T(ws.pop(), x0, p1);
+                        }
+                    }
+                    give();
+                }
+                float* y = y_get();
+                aie::store_v(y, p0.to_vector<float>());
+                y_put();
+                y = y_get();
+                aie::store_v(y, p1.to_vector<float>());
+                y_put();
             }
         } else if (op == OP_ROUTER) {
             // 8 rows of the fp32 router as bf16 hi + lo: x hi (2304) then x lo (2304, into gu) after the header,
