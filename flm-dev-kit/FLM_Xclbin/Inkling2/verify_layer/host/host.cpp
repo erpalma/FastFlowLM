@@ -2105,8 +2105,272 @@ static int gemmb_test(int iters, int nch, int np, int ncb, int reps) {
     return reps > 1 || worst < 5e-2 ? 0 : 1;
 }
 
+static int gemmx_test(int iters, int nch, int np, int ncb, int nset) {
+    constexpr int OP_GEMMX = 12;
+    const int reps = 1;
+    const size_t K = (size_t)ncb * 256;
+    const size_t HDR = (size_t)(X_OFF + nset * K * 8 * 2 + UNIT - 1) / UNIT * UNIT;
+    const size_t YC = (size_t)np * nset * 2 * Y_UNIT;   // floats per channel
+    const size_t NU = (size_t)nch * np * ncb;    // weight units
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(HDR + (size_t)nch * YC * 4);
+    buffer<uint8_t> wt = app.create_bo_buffer<uint8_t>(NU * UNIT);
+    memset(wt.data(), 0, NU * UNIT);
+    for (size_t u = 0; u < NU; u++)
+        for (int b = 0; b < 32 * 2 * 8; b++) {
+            uint8_t* blk = wt.data() + u * UNIT + (size_t)b * 9;
+            blk[0] = (uint8_t)(122 + (int)(urand() * 4));
+            for (int i = 1; i < 9; i++) blk[i] = (uint8_t)(int8_t)(int)std::lround(std::max(-127.0, std::min(127.0, 40 * nrand())));
+        }
+    wt.sync_to_device();
+    memset(io.data(), 0, io.size());
+    int* h = (int*)io.data();
+    h[0] = OP_GEMMX; h[1] = np; h[2] = ncb; h[3] = nset; h[4] = reps;
+    std::vector<std::vector<std::vector<float>>> xv(nset, std::vector<std::vector<float>>(8, std::vector<float>(K)));
+    for (int st = 0; st < nset; st++)
+        for (int t = 0; t < 8; t++)
+            for (size_t k = 0; k < K; k++) {
+                const uint16_t b = f2bf((float)nrand());
+                xv[st][t][k] = bf2f(b);
+                memcpy(io.data() + X_OFF + (size_t)st * K * 16 + ((k / 64) * 8 * 64 + (size_t)t * 64 + k % 64) * 2, &b, 2);
+            }
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    for (int c = 0; c < nch; c++) {
+        const int col = c % 8, r = c / 8;
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((HDR + (size_t)c * YC * 4) / 4)}, {1, 1, 1, (uint32_t)YC}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)HDR}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(c * np * ncb * UNIT)}, {1, 1, 1, (uint32_t)(np * ncb * UNIT)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < nch; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    seq->cmds2seq();
+    double us = 0, best = 1e30;
+    for (int it = 0; it <= iters; it++) {
+        for (size_t i = HDR; i < io.size(); i += 4) *(float*)(io.data() + i) = -1.0f;
+        io.sync_to_device();
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io, wt);
+        run.start();
+        ert_cmd_state st = wait_run(run, 5000);
+        const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        if (it > 0) { us += d; best = std::min(best, d); }
+        io.sync_from_device();
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::printf("run state %d; y units written per channel:", (int)st);
+            for (int c = 0; c < nch; c++) {
+                int n = 0;
+                for (size_t u = 0; u < (size_t)np * nset * 2; u++) n += *(float*)(io.data() + HDR + ((size_t)c * YC + u * Y_UNIT) * 4) != -1.0f;
+                std::printf(" %d/%d", n, np * nset * 2);
+            }
+            std::printf("\n");
+            return 2;
+        }
+    }
+    double err2 = 0, ref2 = 0, worst = 0;
+    for (int c = 0; c < nch; c++)
+        for (int g = 0; g < np; g++)
+            for (int st = 0; st < nset; st++)
+                for (int half = 0; half < 2; half++) {
+                    const float* y = (const float*)(io.data() + HDR) + (size_t)c * YC + (((size_t)g * nset + st) * 2 + half) * Y_UNIT;
+                    for (int t = 0; t < 8; t++) {
+                        double e2 = 0, r2 = 0;
+                        for (int r = 0; r < 8; r++) {
+                            double ref = 0;
+                            for (int cb = 0; cb < ncb; cb++) {
+                                const uint8_t* un = wt.data() + (((size_t)c * np + g) * ncb + cb) * UNIT;
+                                for (int kt = 0; kt < 32; kt++) {
+                                    const uint8_t* blk = un + kt * 144 + half * 72 + r * 9;
+                                    const double sc = std::ldexp(1.0, (int)blk[0] - 133);
+                                    for (int j = 0; j < 8; j++) ref += sc * (int8_t)blk[1 + j] * xv[st][t][cb * 256 + kt * 8 + j];
+                                }
+                            }
+                            const double d = y[8 * r + t] - ref;
+                            e2 += d * d; r2 += ref * ref;
+                            err2 += d * d; ref2 += ref * ref;
+                        }
+                        worst = std::max(worst, std::sqrt(e2 / r2));
+                    }
+                }
+    const double us1 = us / std::max(iters, 1);
+    const double units = (double)np * ncb;   // per channel
+    std::printf("gemmx nch=%d np=%d ncb=%d nset=%d: rel rms err %.3e (worst %.3e); %.1f us per run (best %.1f), %.3f us per unit, %.2f GB/s\n", nch, np, ncb, nset,
+                std::sqrt(err2 / ref2), worst, us1, best, us1 / units, (double)nch * units * 4608 / us1 / 1e3);
+    return worst < 5e-2 ? 0 : 1;
+}
+
+
+// OP_ATTN: one kv head x a slice of its 2048-slot context ring per channel (c: head c / 2, slots 1024 (c % 2) ..), all
+// against an fp64 reference of the same bfp16 data. run.exe attn [iters] [nch] [nblk] [a] [base]
+static void bfp_encode(const float* v, uint8_t* blk) {   // 8 values -> exponent byte + 8 int8
+    float mx = 0;
+    for (int i = 0; i < 8; i++) mx = std::max(mx, std::fabs(v[i]));
+    uint32_t bits;
+    memcpy(&bits, &mx, 4);
+    const int e = (int)((bits >> 23) & 0xff);
+    if (mx == 0 || e < 6) { memset(blk, 0, 9); return; }
+    blk[0] = (uint8_t)e;
+    const float inv = std::ldexp(1.0f, 133 - e);
+    for (int i = 0; i < 8; i++) blk[1 + i] = (uint8_t)(int8_t)std::max(-127, std::min(127, (int)std::nearbyint(v[i] * inv)));
+}
+static double bfp_dec(const uint8_t* blk, int i) { return blk[0] < 6 ? 0.0 : std::ldexp((double)(int8_t)blk[1 + i], (int)blk[0] - 133); }
+
+static int attn_test(int iters, int nch, int nblk, int a, int base) {
+    constexpr int OP_ATTN = 13, DC = 2048;
+    const int SL = nblk * 256;                      // slots per channel
+    const size_t HDRU = 2, NK = (size_t)nblk * 8, NV = (size_t)nblk * 8;
+    const size_t CU = HDRU + NK + (size_t)nblk * (8 + 8);   // units per channel
+    const size_t YC = (size_t)65 * Y_UNIT;
+    std::vector<float> K((size_t)DC * 8 * 128), V((size_t)DC * 8 * 128);
+    for (auto& x : K) x = (float)nrand();
+    for (auto& x : V) x = (float)nrand();
+    xrt::device dev(0);
+    npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
+    npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
+    npu_app app = am->create_app();
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>((size_t)nch * YC * 4);
+    buffer<uint8_t> wt = app.create_bo_buffer<uint8_t>((size_t)nch * CU * UNIT);
+    memset(wt.data(), 0, wt.size());
+    std::vector<double> Kd((size_t)DC * 8 * 128), Vd((size_t)DC * 8 * 128);   // decoded
+    // the slice [slot0, slot0 + SL) of head g of channel c
+    std::vector<float> qv((size_t)nch * 4 * 8 * 128);
+    int L[8];
+    for (int t = 0; t < 8; t++) L[t] = std::max(0, std::min(DC - 1 - t, a - base));
+    for (int c = 0; c < nch; c++) {
+        const int g = c / 2, slot0 = (c % 2) * 1024;
+        uint8_t* ch = wt.data() + (size_t)c * CU * UNIT;
+        int* h = (int*)ch;
+        h[0] = OP_ATTN; h[1] = nblk; h[2] = slot0; h[3] = (a - 1) & (DC - 1);
+        for (int t = 0; t < 8; t++) h[4 + t] = L[t];
+        for (int hh = 0; hh < 4; hh++)
+            for (int t = 0; t < 8; t++)
+                for (int k = 0; k < 128; k++) {
+                    const uint16_t b = f2bf((float)(0.4 * nrand()));
+                    qv[(((size_t)c * 4 + hh) * 8 + t) * 128 + k] = bf2f(b);
+                    if (k % 8 == 7) {   // the kernel quantises Q to bfp16 (8 consecutive k share an exponent): the reference does too
+                        uint8_t blk[9];
+                        float v8[8];
+                        for (int i = 0; i < 8; i++) v8[i] = qv[(((size_t)c * 4 + hh) * 8 + t) * 128 + k - 7 + i];
+                        bfp_encode(v8, blk);
+                        for (int i = 0; i < 8; i++) qv[(((size_t)c * 4 + hh) * 8 + t) * 128 + k - 7 + i] = (float)bfp_dec(blk, i);
+                    }
+                    memcpy(ch + X_OFF + ((size_t)(hh * 2 + k / 64) * 8 * 64 + (size_t)t * 64 + k % 64) * 2, &b, 2);
+                }
+        auto kunit = [&](int u, int ub) {   // K unit u (32 slots from slot0 + 32 u) -> unit ub of the channel
+            uint8_t* un = ch + (HDRU + ub) * UNIT;
+            for (int j = 0; j < 2; j++)
+                for (int ri = 0; ri < 16; ri++) {
+                    const int slot = slot0 + 32 * u + 16 * j + ri;
+                    for (int kt = 0; kt < 16; kt++) {
+                        uint8_t* blk = un + (16 * j + kt) * 144 + (ri / 8) * 72 + (ri % 8) * 9;
+                        bfp_encode(&K[((size_t)slot * 8 + g) * 128 + kt * 8], blk);
+                        for (int i = 0; i < 8; i++) Kd[((size_t)slot * 8 + g) * 128 + kt * 8 + i] = bfp_dec(blk, i);
+                    }
+                }
+        };
+        auto vunit = [&](int q, int b, int ub) {   // V^T unit (pair q, block b) -> unit ub
+            uint8_t* un = ch + (HDRU + ub) * UNIT;
+            for (int kt = 0; kt < 32; kt++)
+                for (int n = 0; n < 16; n++) {
+                    const int hd = 16 * q + n;
+                    float v8[8];
+                    for (int i = 0; i < 8; i++) v8[i] = V[((size_t)(slot0 + 256 * b + 8 * kt + i) * 8 + g) * 128 + hd];
+                    uint8_t* blk = un + kt * 144 + (n / 8) * 72 + (n % 8) * 9;
+                    bfp_encode(v8, blk);
+                    for (int i = 0; i < 8; i++) Vd[((size_t)(slot0 + 256 * b + 8 * kt + i) * 8 + g) * 128 + hd] = bfp_dec(blk, i);
+                }
+        };
+        size_t ub = 0;
+        for (int u = 0; u < nblk * 8; u++) kunit(u, ub++);
+        for (int b = 0; b < nblk; b++) {
+            for (int u = 0; u < 8; u++) kunit(8 * b + u, ub++);
+            for (int q = 0; q < 8; q++) vunit(q, b, ub++);
+        }
+    }
+    wt.sync_to_device();
+    npu_sequence* seq = app.seq();
+    seq->clear_cmds();
+    auto chn = [](int r) { return r ? it_channel_1 : it_channel_0; };
+    for (int c = 0; c < nch; c++) {
+        const int col = c % 8, r = c / 8;
+        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * YC)}, {1, 1, 1, (uint32_t)YC}, {0, 0, 0, 1});
+        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(c * CU * UNIT)}, {1, 1, 1, (uint32_t)(CU * UNIT)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < nch; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    seq->cmds2seq();
+    double us = 0, best = 1e30;
+    for (int it = 0; it <= iters; it++) {
+        for (size_t i = 0; i < io.size(); i += 4) *(float*)(io.data() + i) = -777.0f;
+        io.sync_to_device();
+        const auto t1 = std::chrono::steady_clock::now();
+        xrt::run run = app.create_run(io, wt);
+        run.start();
+        ert_cmd_state st = wait_run(run, 10000);
+        const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count();
+        if (it > 0) { us += d; best = std::min(best, d); }
+        io.sync_from_device();
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::printf("run state %d; y units written per channel:", (int)st);
+            for (int c = 0; c < nch; c++) {
+                int n = 0;
+                for (size_t u = 0; u < 65; u++) n += *(float*)(io.data() + (((size_t)c * 65 + u) * Y_UNIT) * 4) != -777.0f;
+                std::printf(" %d/65", n);
+            }
+            std::printf("\n");
+            return 2;
+        }
+    }
+    double eo = 0, ro = 0, em = 0, rm = 0, el = 0, rl = 0, worst = 0;
+    for (int c = 0; c < nch; c++) {
+        const int g = c / 2, slot0 = (c % 2) * 1024;
+        const float* y = (const float*)io.data() + (size_t)c * YC;
+        for (int hh = 0; hh < 4; hh++)
+            for (int t = 0; t < 8; t++) {
+                std::vector<double> s(SL, -1e300);
+                double m = -1e30;
+                for (int i = 0; i < SL; i++) {
+                    const int slot = slot0 + i, e = ((a - 1) - slot) & (DC - 1);
+                    if (e >= L[t]) continue;
+                    double x = 0;
+                    for (int k = 0; k < 128; k++) x += qv[(((size_t)c * 4 + hh) * 8 + t) * 128 + k] * Kd[((size_t)slot * 8 + g) * 128 + k];
+                    s[i] = x;
+                    m = std::max(m, x);
+                }
+                double l = 0;
+                std::vector<double> o(128, 0.0);
+                for (int i = 0; i < SL; i++) {
+                    if (s[i] == -1e300) continue;
+                    const double p = std::exp2(s[i] - m);
+                    l += p;
+                    for (int n = 0; n < 128; n++) o[n] += p * Vd[((size_t)(slot0 + i) * 8 + g) * 128 + n];
+                }
+                const float gm = y[64 * Y_UNIT + hh * 8 + t], gl = y[64 * Y_UNIT + 32 + hh * 8 + t];
+                if (l > 0) { em += (gm - m) * (gm - m); rm += m * m; el += (gl - l) * (gl - l); rl += l * l; }
+                else if (gl != 0) { std::printf("c %d h %d t %d: expected no valid keys, l = %g m = %g\n", c, hh, t, gl, gm); worst = 9; }
+                double e2 = 0, r2 = 0;
+                for (int n = 0; n < 128; n++) {
+                    const int q = n / 16, half = (n % 16) / 8, r = n % 8;
+                    const double got = y[((size_t)(hh * 8 + q) * 2 + half) * Y_UNIT + 8 * r + t];
+                    const double d = (l > 0 && gl > 0 ? got / gl : 0.0) - (l > 0 ? o[n] / l : 0.0);   // normalised: the softmax output the layer uses
+                    const double rr = l > 0 ? o[n] / l : 0.0;
+                    e2 += d * d; r2 += rr * rr;
+                    eo += d * d; ro += rr * rr;
+                }
+                if (l > 0) worst = std::max(worst, std::sqrt(e2 / r2));
+            }
+    }
+    const double us1 = us / std::max(iters, 1);
+    std::printf("attn nch=%d nblk=%d a=%d base=%d: rel rms O %.3e (worst %.3e), m %.3e, l %.3e; %.1f us per run (best %.1f)\n", nch, nblk, a, base, std::sqrt(eo / std::max(ro, 1e-30)), worst, std::sqrt(em / std::max(rm, 1e-30)), std::sqrt(el / std::max(rl, 1e-30)), us1, best);
+    return worst < 5e-2 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "sink";
+    if (mode == "attn") return attn_test(argc > 2 ? std::atoi(argv[2]) : 5, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1500, argc > 6 ? std::atoi(argv[6]) : 0);
+    if (mode == "gemmx") return gemmx_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
     if (mode == "gemmb") return gemmb_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
     if (mode == "proj8") return proj8_test(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? std::atoi(argv[3]) : 1, argc > 4 ? std::atoi(argv[4]) : 1, argc > 5 ? std::atoi(argv[5]) : 1, argc > 6 ? std::atoi(argv[6]) : 1);
     if (mode == "moe") return moe_test(argc > 2 ? std::atoi(argv[2]) : 20);

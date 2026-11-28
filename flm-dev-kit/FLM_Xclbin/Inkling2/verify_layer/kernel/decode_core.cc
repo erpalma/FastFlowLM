@@ -31,6 +31,19 @@
 //                slice in the layout of inkling2_bfp16.hpp ([k8 32][rows 0-7, 8-15] tiles, 4608 B, padded to the unit), units
 //                [pair][column block]. Every tile is one mac_8x8_8x8T (no dequant, the block exponents are in the data); per pair
 //                two y units (rows 0-7, 8-15) of [row 8][token 8] fp32 (the first 64 floats)
+//   OP_GEMMX     OP_GEMMB with several x sets (the DFlash2 drafter's attention: scores K q, then V^T p): [1] np, [2] ncb, [3] nset
+//                (nset ncb <= 12; nset <= 6 when ncb > 1), [4] reps (bench); the sets' x one after the other from X_OFF (each as in
+//                OP_GEMMB). For every pair, every set: the two y units (rows 0-7, 8-15; [row 8][token 8]) summed over the column
+//                blocks; the y units of a pair are ordered [set][half]. Each weight unit is read once and used by every set.
+//   OP_ATTN      the DFlash2 drafter's attention of one kv head over a slice of its context ring, 8 query tokens x 4 query heads, in
+//                one pass over the keys for the max and one for exp and P V (all products mac_8x8_8x8T, bfp16ebs8). Header words:
+//                [1] nblk (blocks of 256 slots), [2] slot0 (first slot of the slice), [3] (a - 1) mod 2048, [4 + t] L_t, the number of
+//                keys token t sees (key at distance d = a - pos: visible iff 1 <= d <= L_t); then Q (4 heads x 128, pre-scaled by
+//                log2 e / sqrt(128)) as 8 x-chunks ([token 8][64] bf16, head-major). Weight units: K units (32 slots: 16 rows x 256
+//                columns, row i of the unit's first 16 slots in columns 0-127, slot 16 + i in columns 128-255, tile order of OP_GEMMB)
+//                nblk x 8, then per block b: its 8 K units and the 8 V^T units (pair q: head dim rows 16 q .., columns = the block's
+//                256 slots, 8 per exponent). y: O[h][q][half] ([row 8][token 8], unnormalised: sum 2^(s - m) v) 64 units, then one unit
+//                [m (h 4 x token 8) | l] with m the slice max (log2 domain) and l the sum of 2^(s - m)
 //   OP_UP        a loop controller's up projections: [1] nk controllers; the down projection's partials P[k][h][64]
 //                (fp32, h: the x / message half) from X_OFF, padded to the unit; then channel c's units 9 nk c ..
 //                9 nk c + 9 nk - 1, unit u = 16 rows of controller u / 144 as [64 ranks][16 forget | 16 gain] bf16
@@ -44,7 +57,7 @@
 static constexpr int UNIT = 4736;
 static constexpr int RING = 4;
 static constexpr int X_OFF = 128;
-static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_GEMMB = 11, OP_GLUE = 16;
+static constexpr int OP_GEMV_Q4K = 2, OP_EXPERT = 3, OP_ROUTER = 4, OP_TOPK = 5, OP_PROJ = 6, OP_UP = 7, OP_PROJ8 = 8, OP_GEMMB = 11, OP_GEMMX = 12, OP_ATTN = 13, OP_GLUE = 16;
 static constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;
 static constexpr int HB_H2 = 4, HB_H3 = 5, HB_C2 = 6, HB_C3 = 7;   // the h exchange, locks of the row 3 tile
 static constexpr int GL_GO = 8, GL_DONE = 9;                       // the glue core hand-off, own locks
@@ -127,6 +140,34 @@ static inline __attribute__((always_inline)) void mem_barrier() { __builtin_aie2
 using v16 = aie::vector<float, 16>;
 static inline __attribute__((always_inline)) v16 fmul(v16 a, v16 b) { return aie::mul(a, b).to_vector<float>(); }
 static inline __attribute__((always_inline)) v16 fmul(v16 a, float b) { return aie::mul(a, b).to_vector<float>(); }
+
+// OP_ATTN helpers (one copy each: program memory; tiles go through memory to keep the register pressure down). A tile is
+// lane r * 8 + t = (slot sl0 + r, token t); Rf / Lf: the row and the L_t of every lane.
+using av16 = aie::vector<float, 16>;
+static __attribute__((noinline)) aie::mask<16> attn_valid(int k, float sl0, float a1m, const float* Rf, const float* Lf) {
+    av16 e = aie::sub(aie::broadcast<float, 16>(a1m), aie::add(aie::load_v<16>(Rf + 16 * k), aie::broadcast<float, 16>(sl0)));
+    e = aie::select(e, aie::add(e, aie::broadcast<float, 16>(2048.0f)), aie::lt(e, aie::zeros<float, 16>()));
+    return aie::lt(e, aie::load_v<16>(Lf + 16 * k));
+}
+// running max (mx) of the valid scores sv
+static __attribute__((noinline)) void attn_max(float* mx, const float* sv, float sl0, float a1m, const float* Rf, const float* Lf) {
+    for (int k = 0; k < 4; k++) {
+        const av16 x = aie::select(aie::broadcast<float, 16>(-1e30f), aie::load_v<16>(sv + 16 * k), attn_valid(k, sl0, a1m, Rf, Lf));
+        aie::store_v(mx + 16 * k, aie::max(aie::load_v<16>(mx + 16 * k), x));
+    }
+}
+// P = 2^(s - m) of the valid lanes as bf16, its sums added to ls, the transposed bfp16 x tile to po_at
+static __attribute__((noinline)) void attn_p(const float* sv, const float* mh, float* ls, float sl0, float a1m, const float* Rf, const float* Lf, uint8* po_at, bf16* tmp) {
+    for (int k = 0; k < 4; k++) {
+        const av16 arg = aie::min(aie::sub(aie::load_v<16>(sv + 16 * k), aie::load_v<16>(mh + 16 * k)), aie::zeros<float, 16>());
+        aie::vector<bf16, 16> e = aie::exp2<bf16>(arg);
+        e = aie::select(aie::zeros<bf16, 16>(), e, attn_valid(k, sl0, a1m, Rf, Lf));
+        aie::store_v(ls + 16 * k, aie::add(aie::load_v<16>(ls + 16 * k), to_f32<16>(e)));
+        aie::store_v(tmp + 16 * k, e);
+    }
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> po((bfp16ebs8*)po_at);
+    po << to_bfp(aie::transpose(aie::load_v<64>(tmp), 8, 8));
+}
 
 // sc: one scratch buffer every op carves its work areas from (the ops never overlap in time on a core). The single
 // token ops' areas are at SC_*; OP_PROJ8 has its own (P8_*): the 8 tokens' x as bfp16 tiles takes most of the tile.
@@ -257,7 +298,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     for (int r = 0; r < reps; r++) {
                         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8*)u);
                         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8*)((const uint8*)xt + 32 * 72 * cb));
-#pragma clang loop unroll(full)
+#pragma clang loop unroll_count(4)
                         for (int kt = 0; kt < 32; kt++) {
                             const bfp_vec x0 = xs.pop();
                             p0 = mac_8x8_8x8T(ws.pop(), x0, p0);
@@ -271,6 +312,189 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                 y_put();
                 y = y_get();
                 aie::store_v(y, p1.to_vector<float>());
+                y_put();
+            }
+        } else if (op == OP_GEMMX) {
+            const int np = a1, ncb = a2, nset = h[3], reps = h[4] > 1 ? h[4] : 1;
+            uint8* const stg = sc + P8_STG;
+            bfp16ebs8* const xt = (bfp16ebs8*)(sc + P8_X);
+            float* const accm = (float*)(sc + P8_ACC);   // [set][half][64]
+            {
+                aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(xt);
+                for (int c = 0; c < nset * ncb * 4; c++) {
+                    read(stg, 1024);
+                    const bf16* sg = (const bf16*)stg;
+                    for (int s = 0; s < 8; s++) {
+                        aie::vector<bf16, 16> v0 = aie::concat(aie::load_v<8>(sg + 8 * s), aie::load_v<8>(sg + 64 + 8 * s));
+                        aie::vector<bf16, 16> v1 = aie::concat(aie::load_v<8>(sg + 128 + 8 * s), aie::load_v<8>(sg + 192 + 8 * s));
+                        aie::vector<bf16, 16> v2 = aie::concat(aie::load_v<8>(sg + 256 + 8 * s), aie::load_v<8>(sg + 320 + 8 * s));
+                        aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
+                        xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
+                    }
+                }
+                give();
+            }
+            for (int g = 0; g < np; g++) {
+                for (int cb = 0; cb < ncb; cb++) {
+                    const uint8* u = take();
+                    for (int st = 0; st < nset; st++) {
+                        aie::accum<accfloat, 64> p0 = aie::zeros<accfloat, 64>(), p1 = aie::zeros<accfloat, 64>();
+                        if (cb) {
+                            p0.from_vector(aie::load_v<64>(accm + st * 128));
+                            p1.from_vector(aie::load_v<64>(accm + st * 128 + 64));
+                        }
+                        for (int r = 0; r < reps; r++) {
+                            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8*)u);
+                            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8*)((const uint8*)xt + (st * ncb + cb) * 32 * 72));
+#pragma clang loop unroll_count(4)
+                            for (int kt = 0; kt < 32; kt++) {
+                                const bfp_vec x0 = xs.pop();
+                                p0 = mac_8x8_8x8T(ws.pop(), x0, p0);
+                                p1 = mac_8x8_8x8T(ws.pop(), x0, p1);
+                            }
+                        }
+                        if (cb + 1 < ncb) {
+                            aie::store_v(accm + st * 128, p0.to_vector<float>());
+                            aie::store_v(accm + st * 128 + 64, p1.to_vector<float>());
+                        } else {
+                            float* y = y_get();
+                            aie::store_v(y, p0.to_vector<float>());
+                            y_put();
+                            y = y_get();
+                            aie::store_v(y, p1.to_vector<float>());
+                            y_put();
+                        }
+                    }
+                    give();
+                }
+            }
+        } else if (op == OP_ATTN) {
+            const int nblk = a1, slot0 = a2, a1m = h[3];
+            float lane_l[8];
+            for (int t = 0; t < 8; t++) lane_l[t] = (float)h[4 + t];
+            uint8* const stg = sc + P8_STG;
+            bfp16ebs8* const qt = (bfp16ebs8*)(sc + 0);                      // [4 h][16] tiles
+            uint8* const pt = sc + 4608;                                      // [4 h][32] tiles
+            float* const oacc = (float*)(sc + 13824);                         // [4 h][8 q][2 half][64]
+            float* const mm = (float*)(sc + 30208);                           // [4 h][64]
+            float* const ll = (float*)(sc + 31232);                           // [4 h][64]
+            float* const lane = (float*)(sc + 32256);                         // [64] L_t, then the row of each lane
+            {
+                aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo(qt);
+                for (int c = 0; c < 8; c++) {
+                    read(stg, 1024);
+                    const bf16* sg = (const bf16*)stg;
+                    for (int s = 0; s < 8; s++) {
+                        aie::vector<bf16, 16> v0 = aie::concat(aie::load_v<8>(sg + 8 * s), aie::load_v<8>(sg + 64 + 8 * s));
+                        aie::vector<bf16, 16> v1 = aie::concat(aie::load_v<8>(sg + 128 + 8 * s), aie::load_v<8>(sg + 192 + 8 * s));
+                        aie::vector<bf16, 16> v2 = aie::concat(aie::load_v<8>(sg + 256 + 8 * s), aie::load_v<8>(sg + 320 + 8 * s));
+                        aie::vector<bf16, 16> v3 = aie::concat(aie::load_v<8>(sg + 384 + 8 * s), aie::load_v<8>(sg + 448 + 8 * s));
+                        xo << to_bfp(aie::concat(aie::concat(v0, v1), aie::concat(v2, v3)));
+                    }
+                }
+                give();
+            }
+            for (int i = 0; i < 64; i++) lane[i] = lane_l[i & 7];
+            float* const Rf = lane + 64;
+            float* const sv = lane + 128;                                    // scores of one tile
+            bf16* const tmpb = (bf16*)(lane + 192);
+            for (int i = 0; i < 64; i++) Rf[i] = (float)(i >> 3);
+            const float* const Lf = lane;
+            const float a1f = (float)a1m;
+            // C[ctx row 8][token 8] of the unit's tile pair (p = 0, 1) of half j for head hh
+            auto scores = [&](const uint8* u, int hh, int j, aie::accum<accfloat, 64>& s0, aie::accum<accfloat, 64>& s1) __attribute__((noinline)) {
+                s0 = aie::zeros<accfloat, 64>();
+                s1 = aie::zeros<accfloat, 64>();
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8*)(u + j * 16 * 144));
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8*)((const uint8*)qt + hh * 16 * 72));
+#pragma clang loop unroll_count(2)
+                for (int kt = 0; kt < 16; kt++) {
+                    const bfp_vec x0 = xs.pop();
+                    s0 = mac_8x8_8x8T(ws.pop(), x0, s0);
+                    s1 = mac_8x8_8x8T(ws.pop(), x0, s1);
+                }
+            };
+            for (int i = 0; i < 4 * 64; i++) mm[i] = -1e30f;
+            // pass 1: the max
+            for (int uu = 0; uu < nblk * 8; uu++) {
+                const uint8* u = take();
+                for (int hh = 0; hh < 4; hh++) {
+                    for (int j = 0; j < 2; j++) {
+                        aie::accum<accfloat, 64> s0, s1;
+                        scores(u, hh, j, s0, s1);
+                        const float b0 = (float)(slot0 + 32 * uu + 16 * j);
+                        aie::store_v(sv, s0.to_vector<float>());
+                        attn_max(mm + hh * 64, sv, b0, a1f, Rf, Lf);
+                        aie::store_v(sv, s1.to_vector<float>());
+                        attn_max(mm + hh * 64, sv, b0 + 8.0f, a1f, Rf, Lf);
+                    }
+                }
+                give();
+            }
+            // max over the rows, broadcast back: mm[h][r * 8 + t] = max_r
+            for (int hh = 0; hh < 4; hh++) {
+                float* m = mm + hh * 64;
+                for (int t = 0; t < 8; t++) {
+                    float x = m[t];
+                    for (int r = 1; r < 8; r++) x = x > m[r * 8 + t] ? x : m[r * 8 + t];
+                    for (int r = 0; r < 8; r++) m[r * 8 + t] = x;
+                }
+            }
+            for (int i = 0; i < 4 * 64; i++) ll[i] = 0.0f;
+            // pass 2
+            for (int b = 0; b < nblk; b++) {
+                for (int uu = 0; uu < 8; uu++) {
+                    const uint8* u = take();
+                    for (int hh = 0; hh < 4; hh++) {
+                        for (int j = 0; j < 2; j++) {
+                            aie::accum<accfloat, 64> s0, s1;
+                            scores(u, hh, j, s0, s1);
+                            const float b0 = (float)(slot0 + 256 * b + 32 * uu + 16 * j);
+                            aie::store_v(sv, s0.to_vector<float>());
+                            attn_p(sv, mm + hh * 64, ll + hh * 64, b0, a1f, Rf, Lf, pt + (hh * 32 + 4 * uu + 2 * j) * 72, tmpb);
+                            aie::store_v(sv, s1.to_vector<float>());
+                            attn_p(sv, mm + hh * 64, ll + hh * 64, b0 + 8.0f, a1f, Rf, Lf, pt + (hh * 32 + 4 * uu + 2 * j + 1) * 72, tmpb);
+                        }
+                    }
+                    give();
+                }
+                for (int q = 0; q < 8; q++) {
+                    const uint8* u = take();
+                    for (int hh = 0; hh < 4; hh++) {
+                        float* oa = oacc + (hh * 8 + q) * 128;
+                        aie::accum<accfloat, 64> v0 = aie::zeros<accfloat, 64>(), v1 = aie::zeros<accfloat, 64>();
+                        if (b) {
+                            v0.from_vector(aie::load_v<64>(oa));
+                            v1.from_vector(aie::load_v<64>(oa + 64));
+                        }
+                        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8*)u);
+                        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8*)(pt + hh * 32 * 72));
+#pragma clang loop unroll_count(2)
+                        for (int kt = 0; kt < 32; kt++) {
+                            const bfp_vec x0 = xs.pop();
+                            v0 = mac_8x8_8x8T(ws.pop(), x0, v0);
+                            v1 = mac_8x8_8x8T(ws.pop(), x0, v1);
+                        }
+                        aie::store_v(oa, v0.to_vector<float>());
+                        aie::store_v(oa + 64, v1.to_vector<float>());
+                    }
+                    give();
+                }
+            }
+            for (int i = 0; i < 4 * 8 * 2; i++) {
+                float* y = y_get();
+                aie::store_v(y, aie::load_v<64>(oacc + i * 64));
+                y_put();
+            }
+            {
+                float* y = y_get();
+                for (int hh = 0; hh < 4; hh++)
+                    for (int t = 0; t < 8; t++) {
+                        float l = 0;
+                        for (int r = 0; r < 8; r++) l += ll[hh * 64 + r * 8 + t];
+                        y[hh * 8 + t] = mm[hh * 64 + t];
+                        y[32 + hh * 8 + t] = l;
+                    }
                 y_put();
             }
         } else if (op == OP_ROUTER) {
