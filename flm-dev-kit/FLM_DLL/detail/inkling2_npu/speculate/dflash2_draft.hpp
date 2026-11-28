@@ -1,0 +1,56 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file dflash2_draft.hpp
+/// \brief the DFlash2 block-diffusion drafter of Inkling-2-Mini (incoai/Inkling-2-Mini-DFlash2), on the host
+/// \note Reads dflash_weight.q4nx (bfp16 matrices, bf16 norms / convolutions / selector) in place. One sequence.
+///       Per cycle: draft() = 8 rows (the anchor token + 7 mask tokens, embedded through the target's embed_norm),
+///       5 sliding-window (2048) layers with two-tap grouped dynamic convolutions around attention and MLP, attending
+///       to the context's K/V (computed from the target's taps by extend()) and to the block (non-causal),
+///       then the low-rank candidate selector over the top 16 raw target logits of each drafted row.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace dflash2 {
+
+constexpr int D = 2304, NTAP = 4, BLOCK = 8, NDRAFT = BLOCK - 1;
+constexpr int VOCAB = 200058;   // real vocabulary (the selector's codebooks have 201024 rows)
+
+/// \brief the target's lm_head on T final-normed rows hn[T][D]: raw (no softcap) logits[T][VOCAB]
+using lm_head_fn = std::function<void(const float* hn, int T, float* logits)>;
+
+class drafter {
+public:
+    drafter();
+    ~drafter();
+    drafter(const drafter&) = delete;
+    drafter& operator=(const drafter&) = delete;
+
+    /// \brief map PKG_DIR/dflash_weight.q4nx (or a .q4nx file path); throws on a missing or misshapen tensor
+    void load(const std::string& path);
+    /// \brief the context is empty again
+    void reset();
+    /// \brief positions whose K/V are known: [0, context_length())
+    int context_length() const;
+    /// \brief the taps of positions [pos0, pos0 + n) ([n][NTAP][D] fp32, the target's) into the context K/V.
+    ///        pos0 <= context_length(): rows from it on are recomputed (a rollback); a pos0 beyond it drops the older
+    ///        context (the taps kept by the target are a window)
+    void extend(int pos0, int n, const float* taps);
+    /// \brief draft the 7 tokens after `anchor` (token id; the first token of the block, at position `pos`, which is
+    ///        context_length()). anchor_emb / mask_emb: the block's input rows (embed_norm applied), [D] each.
+    ///        Greedy: out[j] is the selector's pick for the token after block position j (j = 0 .. 6)
+    void draft(int pos, int anchor, const float* anchor_emb, const float* mask_emb, const lm_head_fn& lm, int* out);
+
+    /// \brief DIAG: the last draft's final-normed rows [8][D], and the selector projection [8][256]
+    const float* last_hidden() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> p_;
+};
+
+}  // namespace dflash2

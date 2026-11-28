@@ -323,6 +323,12 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
 /// \brief logits[VOCAB] = softcap(lm_head . x) of one final-normed token
 void lm_head(const weights& w, const float* x, float* logits);
 
+/// \brief raw (no softcap) lm_head logits of T final-normed rows x[T][D]: logits[T][VOCAB]
+void lm_head_raw(const weights& w, const float* x, int T, float* logits);
+
+/// \brief the input row of a token: rms_norm(embed[id]) * embed_norm
+void embed_token(const weights& w, int id, float* out);
+
 /// \brief the DFlash2 drafter's taps: hidden states at layer VISITS 5, 23, 41 (the input of that visit's layer, i.e. the
 ///        residual stream the visit reads) and 48 (the final-normed x), counted over the 48 layer applications
 ///        (layers 6-17 three times). One fp32 row [NTAP][D] per position, kept for the latest `cap` positions.

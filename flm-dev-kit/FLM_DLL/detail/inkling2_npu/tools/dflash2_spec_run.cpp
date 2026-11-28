@@ -1,0 +1,224 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file dflash2_spec_run.cpp
+/// \brief the DFlash2 drafter and the speculation loop on the host (no NPU)
+///
+/// Usage:
+///   dflash2_spec_run check DFLASH_PKG WORK_DIR NAME      the drafter alone against the reference (scripts/g3_export.py):
+///        WORK_DIR/{NAME.taps.f32, NAME.emb.f32, NAME.ref.json, NAME.hn.<a>.f32, lm_head.bf16, mask_emb.f32}
+///   dflash2_spec_run spec MODEL_Q4NX DFLASH_PKG STREAM_IDS P [--new N] [--depth D] [--taps-from FILE]
+///        prompt = the first P ids; plain greedy for N tokens, then the loop: draft (7) -> verify (8 rows, one token at a
+///        time on the host model) -> accept the longest matching prefix (depth D of the 7, default 7) -> rollback(keep).
+///        The output must equal plain greedy; prints the acceptance length and the cycle timings.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "../inkling2_host.hpp"
+#include "nlohmann/json.hpp"
+#include "speculate/dflash2_draft.hpp"
+
+using namespace inkling2_host;
+using clk = std::chrono::steady_clock;
+static double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
+
+template <class T>
+static std::vector<T> read_bin(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { std::fprintf(stderr, "cannot open %s\n", path.c_str()); std::exit(2); }
+    std::vector<T> v(f.tellg() / sizeof(T));
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(v.data()), v.size() * sizeof(T));
+    return v;
+}
+
+static int argmax(const float* l, int n) {
+    int a = 0;
+    for (int i = 1; i < n; i++) if (l[i] > l[a]) a = i;
+    return a;
+}
+
+static int check(int argc, char** argv) {
+    const std::string pkg = argv[2], dir = argv[3], name = argv[4];
+    dflash2::drafter dr;
+    auto t = clk::now();
+    dr.load(pkg);
+    std::printf("load %.2f s\n", since(t));
+    const auto taps = read_bin<float>(dir + "/" + name + ".taps.f32");
+    const auto emb = read_bin<float>(dir + "/" + name + ".emb.f32");
+    const auto mask = read_bin<float>(dir + "/mask_emb.f32");
+    const auto lmh = read_bin<uint16_t>(dir + "/lm_head.bf16");
+    const int V = dflash2::VOCAB, D = dflash2::D;
+    std::vector<float> lm((size_t)V * D);
+    for (size_t i = 0; i < lm.size(); i++) { uint32_t u = (uint32_t)lmh[i] << 16; std::memcpy(&lm[i], &u, 4); }
+    nlohmann::json ref;
+    { std::ifstream f(dir + "/" + name + ".ref.json"); f >> ref; }
+    // the stream ids are not exported: the anchor token is only used as the selector's first predecessor, so take it
+    // from the reference run's anchor id field
+    int bad = 0;
+    for (auto it = ref["anchors"].begin(); it != ref["anchors"].end(); ++it) {
+        const int a = std::stoi(it.key());
+        const std::vector<int> want = it.value().get<std::vector<int>>();
+        const int anchor = ref["ids"][a].get<int>();
+        dr.extend(dr.context_length(), a - dr.context_length(), taps.data() + (size_t)dr.context_length() * 4 * D);
+        auto lmf = [&](const float* hn, int T, float* out) {
+#pragma omp parallel for schedule(static)
+            for (int i = 0; i < T * V; i++) {
+                const int r = i / V, c = i % V;
+                float s = 0;
+                const float* x = hn + (size_t)r * D;
+                const float* w = &lm[(size_t)c * D];
+                for (int k = 0; k < D; k++) s += x[k] * w[k];
+                out[i] = s;
+            }
+        };
+        std::vector<int> got(7);
+        t = clk::now();
+        dr.draft(a, anchor, emb.data() + (size_t)a * D, mask.data(), lmf, got.data());
+        const double sec = since(t);
+        const auto hnref = read_bin<float>(dir + "/" + name + ".hn." + it.key() + ".f32");
+        double maxd = 0, maxr = 0;
+        for (size_t i = 0; i < hnref.size(); i++) {
+            maxd = std::max(maxd, (double)std::fabs(hnref[i] - dr.last_hidden()[i]));
+            maxr = std::max(maxr, (double)std::fabs(hnref[i]));
+        }
+        const bool ok = got == want;
+        bad += !ok;
+        std::printf("anchor %d: draft %.2f s, path %s, hn max |diff| %.3g (max |ref| %.3g)\n", a, sec, ok ? "equal" : "DIFFERENT", maxd, maxr);
+        if (!ok) {
+            for (int i = 0; i < 7; i++) std::printf("  %d: got %d want %d\n", i, got[i], want[i]);
+        }
+    }
+    return bad ? 1 : 0;
+}
+
+static int spec(int argc, char** argv) {
+    const std::string model_path = argv[2], pkg = argv[3];
+    const int P = std::atoi(argv[5]);
+    int n_new = 96, depth = 7;
+    std::string taps_from;
+    for (int i = 6; i + 1 < argc; i += 2) {
+        if (!std::strcmp(argv[i], "--new")) n_new = std::atoi(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--depth")) depth = std::atoi(argv[i + 1]);
+    }
+    std::vector<int> stream;
+    { std::ifstream f(argv[4]); int x; while (f >> x) stream.push_back(x); }
+    const std::vector<int> prompt(stream.begin(), stream.begin() + P);
+
+    model m;
+    auto t = clk::now();
+    m.load(model_path);
+    m.set_max_length(P + n_new + 64);
+    dflash2::drafter dr;
+    dr.load(pkg);
+    std::printf("load %.2f s\n", since(t));
+    tap_sink taps;
+    taps.resize(2048);
+    m.set_tap_sink(&taps);
+    const int TAPROW = NTAP * D;
+
+    // ---- plain greedy
+    std::vector<float> logits(VOCAB);
+    t = clk::now();
+    m.run(prompt.data(), P, logits.data());
+    const double t_prefill = since(t);
+    std::vector<int> plain;
+    {
+        // global K/V rows of the prompt stay in the cache: plain decode continues from them and spec restarts from the
+        // saved prompt state (position P, same conv states), because positions are overwritten
+        std::vector<u8> fixed0(model::fixed_bytes());
+        m.save_fixed(fixed0.data());
+        int tok = argmax(logits.data(), VOCAB);
+        t = clk::now();
+        for (int i = 0; i < n_new; i++) {
+            plain.push_back(tok);
+            m.run(&tok, 1, logits.data());
+            tok = argmax(logits.data(), VOCAB);
+        }
+        std::printf("prefill %d tok %.2f s; plain greedy %d tok %.2f s (%.0f ms/tok)\n", P, t_prefill, n_new, since(t), 1e3 * since(t) / n_new);
+        // back to the prompt state
+        m.load_fixed(fixed0.data(), P);
+        taps.truncate(P);
+    }
+
+    // ---- speculation
+    std::vector<float> mask_emb(D), anchor_emb(D);
+    embed_token(m.w(), 200056, mask_emb.data());
+    auto lmf = [&](const float* hn, int T, float* out) { lm_head_raw(m.w(), hn, T, out); };
+    std::vector<int> out;
+    int tok = plain[0];   // the first token comes from the prefill logits (same as plain)
+    out.push_back(tok);
+    std::vector<float> tbuf;
+    const size_t cf = m.conv_floats();
+    std::vector<float> convs(cf * 9);
+    std::vector<float> vlog((size_t)8 * VOCAB);
+    double t_ext = 0, t_draft = 0, t_ver = 0;
+    std::vector<int> lens;
+    std::vector<float> cur_logits(VOCAB);
+    t = clk::now();
+    while ((int)out.size() < n_new) {
+        const int pos = m.position();
+        auto t0 = clk::now();
+        // context = taps of every position below the anchor
+        const int have = dr.context_length();
+        int from = std::max(have, taps.lo);
+        if (!taps.has(from, pos - from)) { std::fprintf(stderr, "taps %d..%d missing (lo %d hi %d)\n", from, pos, taps.lo, taps.hi); return 1; }
+        tbuf.resize((size_t)(pos - from) * TAPROW);
+        for (int i = from; i < pos; i++) std::memcpy(&tbuf[(size_t)(i - from) * TAPROW], taps.row(i), TAPROW * sizeof(float));
+        dr.extend(from, pos - from, tbuf.data());
+        t_ext += since(t0);
+        t0 = clk::now();
+        embed_token(m.w(), tok, anchor_emb.data());
+        int blk[8];
+        blk[0] = tok;
+        dr.draft(pos, tok, anchor_emb.data(), mask_emb.data(), lmf, blk + 1);
+        t_draft += since(t0);
+        t0 = clk::now();
+        for (int i = 0; i < 8; i++) {
+            m.save_conv(convs.data() + cf * i);
+            m.run(blk + i, 1, vlog.data() + (size_t)i * VOCAB);
+        }
+        m.save_conv(convs.data() + cf * 8);
+        t_ver += since(t0);
+        // accept: draft j (blk[j], j >= 1) is right iff row j - 1's argmax equals it
+        int k = 0;
+        while (k < depth && argmax(vlog.data() + (size_t)k * VOCAB, VOCAB) == blk[k + 1]) k++;
+        const int bonus = argmax(vlog.data() + (size_t)k * VOCAB, VOCAB);
+        for (int j = 1; j <= k; j++) out.push_back(blk[j]);
+        out.push_back(bonus);
+        lens.push_back(k + 1);
+        // keep the anchor and k accepted drafts: rows 0..k
+        m.load_conv(convs.data() + cf * (k + 1));
+        m.set_position(pos + k + 1);
+        taps.truncate(pos + k + 1);
+        tok = bonus;
+    }
+    out.resize(n_new);
+    double al = 0;
+    for (int l : lens) al += l;
+    al /= lens.size();
+    int diff = -1;
+    for (int i = 0; i < n_new; i++) if (out[i] != plain[i]) { diff = i; break; }
+    std::printf("spec: %zu cycles, AL %.2f (depth %d), output %s plain greedy%s\n", lens.size(), al, depth, diff < 0 ? "==" : "!=",
+                diff < 0 ? "" : (" (first diff at " + std::to_string(diff) + ")").c_str());
+    std::printf("  per cycle: extend %.1f ms, draft %.0f ms, verify(8, host sequential) %.0f ms\n", 1e3 * t_ext / lens.size(),
+                1e3 * t_draft / lens.size(), 1e3 * t_ver / lens.size());
+    // for the stream's own continuation (P onward), how often the plain output equals the stream
+    int eq = 0, tot = std::min<int>(n_new, (int)stream.size() - P);
+    for (int i = 0; i < tot; i++) eq += plain[i] == stream[P + i];
+    std::printf("  plain greedy equals the stream continuation on %d/%d tokens\n", eq, tot);
+    return diff < 0 ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 5 && !std::strcmp(argv[1], "check")) return check(argc, argv);
+    if (argc >= 6 && !std::strcmp(argv[1], "spec")) return spec(argc, argv);
+    std::fprintf(stderr, "usage: %s check DFLASH_PKG WORK_DIR NAME | spec MODEL_Q4NX DFLASH_PKG STREAM_IDS P [--new N] [--depth D]\n", argv[0]);
+    return 2;
+}
