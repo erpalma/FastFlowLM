@@ -2191,7 +2191,9 @@ static int route8_test(int iters) {
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* am = mgr.register_xclbin("build/xclbins/verify.xclbin");
     npu_app app = am->create_app();
-    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(RES + 3 * Y_UNIT * 4);
+    const int rep = std::getenv("R8_REP") ? std::atoi(std::getenv("R8_REP")) : 0;   // TOPK8 header word 1: copies of its 3 y units
+    const int nrp = rep > 0 ? rep : 1;
+    buffer<uint8_t> io = app.create_bo_buffer<uint8_t>(RES + 3 * nrp * Y_UNIT * 4);
     buffer<uint8_t> wt = app.create_bo_buffer<uint8_t>((size_t)NCH * 9 * UNIT);
     memset(io.data(), 0, io.size());
     memset(wt.data(), 0, wt.size());
@@ -2245,6 +2247,7 @@ static int route8_test(int iters) {
             }
         }
     ((int*)(io.data() + TKO))[0] = OP_TOPK8;
+    ((int*)(io.data() + TKO))[1] = rep;
     memcpy(io.data() + TKO + X_OFF, bias.data(), E * 4);
     const uint64_t io_a = io.bo().address() + 0x80000000ull;
     (void)io_a;
@@ -2263,7 +2266,7 @@ static int route8_test(int iters) {
     seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
     seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 2);
     seq->rtp_write(HUB, HUB_START_LOCK, 1);
-    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(5), it_channel_1, {0, 0, 0, (uint32_t)(RES / 4)}, {1, 1, 1, (uint32_t)(3 * Y_UNIT)}, {0, 0, 0, 1});
+    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(5), it_channel_1, {0, 0, 0, (uint32_t)(RES / 4)}, {1, 1, 1, (uint32_t)(3 * nrp * Y_UNIT)}, {0, 0, 0, 1});
     seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)TKO}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
     seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
     seq->cmds2seq();
@@ -2338,6 +2341,8 @@ static int route8_test(int iters) {
     }
     int ubad = (int)U.size() != nu || ovf;
     for (int s = 0; s < (int)U.size() && s < 48; s++) ubad += un[s] != U[s];
+    for (int rp = 1; rp < nrp; rp++)   // every copy equals the first
+        ubad += memcmp(io.data() + RES + (size_t)rp * 3 * Y_UNIT * 4, io.data() + RES, (size_t)3 * Y_UNIT * 4) != 0;
     std::printf("route8: (ideal hi/lo scheme rel rms %.3e, hi only %.3e) logits rel rms err %.3e; top-8 id mismatches %d/64; max |w err| %.2e; union nu=%d (ref %d) overflow %d union mismatches %d; %.1f us per run\n",
                 std::sqrt(id2 / lr2_all), std::sqrt(ho2 / lr2_all), std::sqrt(le2 / lr2), bad, werr, nu, (int)U.size(), ovf, ubad, us / std::max(iters, 1));
     return (std::sqrt(le2 / lr2) < 1e-3 && !bad && !ubad) ? rc : 1;
