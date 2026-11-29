@@ -17,8 +17,13 @@
 /// i (1 ..) to the i-th CPU of the list (default: not pinned). Measured (verify ms, quiet / memory-stream load): spin 0
 /// equals OMP_WAIT_POLICY=passive; spinning 20-100 us was 2-12 ms slower, 8 threads 10-30 ms slower (host experts),
 /// pinning to 15 CPUs much slower under load.
+///
+/// prewake(): the regions after an NPU run pay the workers' wake-up from a sleep through the run (~50-80 us per region,
+/// more than a spin that ends before the run does). The caller announces the run's expected end: an alarm thread wakes
+/// the workers `lead` before it and they spin until the region starts or the hold ends.
 #pragma once
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -33,6 +38,8 @@
 #ifdef __linux__
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -95,6 +102,13 @@ public:
         this->gen.fetch_add(1, std::memory_order_seq_cst);
         wake();
         for (auto& t : this->th) t.join();
+#ifdef __linux__
+        if (this->alarm.joinable()) {
+            this->aseq.fetch_add(1, std::memory_order_seq_cst);
+            syscall(SYS_futex, (uint32_t*)&this->aseq, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+            this->alarm.join();
+        }
+#endif
     }
     pool(const pool&) = delete;
     pool& operator=(const pool&) = delete;
@@ -120,6 +134,23 @@ public:
         while (this->pending.load(std::memory_order_acquire) != 0) _mm_pause();
         in_region() = false;
         this->busy.store(false, std::memory_order_release);
+    }
+
+    /// \brief the sleeping workers spin from `at` until `at + hold` or the next region (a region that starts before `at`
+    ///        cancels it; a later call replaces it). Not thread-safe: the thread that runs the regions calls it
+    void prewake(std::chrono::steady_clock::time_point at, std::chrono::steady_clock::duration hold) {
+#ifdef __linux__
+        if (!this->alarm.joinable()) this->alarm = std::thread([this] { this->alarm_loop(); });
+        this->a_at.store(at.time_since_epoch().count(), std::memory_order_relaxed);
+        this->a_hold.store(hold.count(), std::memory_order_relaxed);
+        this->a_gen.store(this->gen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        this->aseq.fetch_add(1, std::memory_order_seq_cst);
+        if (this->a_sleeping.load(std::memory_order_seq_cst))
+            syscall(SYS_futex, (uint32_t*)&this->aseq, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+#else
+        (void)at;
+        (void)hold;
+#endif
     }
 
     /// \brief all nt threads of the region (spins: the threads are in the region)
@@ -168,6 +199,13 @@ private:
                 if ((g = this->gen.load(std::memory_order_seq_cst)) == seen) sleep(seen);
                 this->sleepers.fetch_sub(1, std::memory_order_seq_cst);
                 g = this->gen.load(std::memory_order_acquire);
+                if (g == seen) {   // woken without a region: a prewake, spin until its hold ends
+                    const int64_t until = this->warm_until.load(std::memory_order_relaxed);
+                    for (int k = 1; (g = this->gen.load(std::memory_order_acquire)) == seen; k++) {
+                        _mm_pause();
+                        if ((k & 31) == 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= until) break;
+                    }
+                }
             }
             seen = g;
             if (this->stop.load(std::memory_order_relaxed)) return;
@@ -176,9 +214,38 @@ private:
         }
     }
 
+#ifdef __linux__
+    void alarm_loop() {
+        prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);   // the default 50 us slack would eat the lead
+        uint32_t seen = 0;
+        for (;;) {
+            uint32_t a = this->aseq.load(std::memory_order_seq_cst);
+            while (a == seen) {
+                this->a_sleeping.store(true, std::memory_order_seq_cst);
+                if ((a = this->aseq.load(std::memory_order_seq_cst)) == seen)
+                    syscall(SYS_futex, (uint32_t*)&this->aseq, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+                this->a_sleeping.store(false, std::memory_order_relaxed);
+                a = this->aseq.load(std::memory_order_seq_cst);
+            }
+            seen = a;
+            if (this->stop.load(std::memory_order_relaxed)) return;
+            // steady_clock is CLOCK_MONOTONIC (libstdc++ on Linux), its count in ns
+            const int64_t at = this->a_at.load(std::memory_order_relaxed);
+            const timespec ts{(time_t)(at / 1000000000), (long)(at % 1000000000)};
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+            if (this->aseq.load(std::memory_order_seq_cst) != seen) continue;   // replaced
+            if (this->gen.load(std::memory_order_seq_cst) != this->a_gen.load(std::memory_order_relaxed)) continue;   // the region started
+            this->warm_until.store(std::chrono::steady_clock::now().time_since_epoch().count() + this->a_hold.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+            if (this->sleepers.load(std::memory_order_seq_cst) > 0) wake();
+        }
+    }
+#endif
+
     const int nt;
     const std::chrono::steady_clock::duration spin;
     std::vector<std::thread> th;
+    std::thread alarm;
     void (*fn)(void*, const team&) = nullptr;
     void* ctx = nullptr;
     alignas(64) std::atomic<uint32_t> gen{0};
@@ -188,6 +255,11 @@ private:
     std::atomic<int> bcount{0};
     alignas(64) std::atomic<bool> busy{false};
     std::atomic<bool> stop{false};
+    alignas(64) std::atomic<int64_t> warm_until{0};
+    alignas(64) std::atomic<uint32_t> aseq{0};
+    std::atomic<bool> a_sleeping{false};
+    std::atomic<int64_t> a_at{0}, a_hold{0};
+    std::atomic<uint32_t> a_gen{0};
 };
 
 inline void team::barrier() const {

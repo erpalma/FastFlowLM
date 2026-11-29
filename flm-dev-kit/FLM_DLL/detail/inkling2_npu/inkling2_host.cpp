@@ -1387,7 +1387,7 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
     rms_norm(out, y->data(), g, D);
 }
 
-void control_norm_rows(const ctrl_rows* jobs, int nj, int T) {
+void control_norm_rows(const ctrl_rows* jobs, int nj, int T, const std::function<void(const inkling2_pool::team&)>& tail) {
     // control()'s steps with the same per-element arithmetic (bit-identical to control_norm per row), the team split
     // over rank blocks / column blocks instead of rows: each controller's weights are read once for all T rows
     constexpr int TB = ctrl_rows::TB;
@@ -1464,6 +1464,10 @@ void control_norm_rows(const ctrl_rows* jobs, int nj, int T) {
         tm.for_static(n4, up);
         tm.barrier();
         tm.for_static(n1, norm_y);
+        if (tail) {
+            tm.barrier();
+            tail(tm);
+        }
     });
 }
 

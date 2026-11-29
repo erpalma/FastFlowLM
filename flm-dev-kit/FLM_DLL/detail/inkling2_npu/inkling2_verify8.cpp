@@ -90,6 +90,45 @@ ert_cmd_state wait_run(xrt::run& run, int ms) {
     }
     return st;
 }
+
+// the verify's 8 rows' router logits of expert e (fp32). A functor, not a lambda: the fused step (after the ffn controller)
+// and host_route() run the same compiled loop
+constexpr int RNB = inkling2_verify8::NB;
+struct router_dot {
+    const float* W;
+    const float* X;
+    float* lg;
+    void operator()(int64_t e) const {
+        const float* w = this->W + (size_t)e * D;
+        for (int t = 0; t < RNB; t++) {
+            const float* x = this->X + (size_t)t * D;
+            float a = 0;
+            for (int c = 0; c < D; c++) a += w[c] * x[c];
+            this->lg[t * NE + e] = a;
+        }
+    }
+};
+/// \brief INKLING2_V8_PREWAKE_US: wake the pool's workers this long before a run's expected end (default 50, 0: off);
+///        INKLING2_V8_PREWAKE_HOLD_US: how long they spin for it at most (default 2 lead + 100). Measured (verify ms):
+///        50 us 2-4 ms faster than off, quiet and under a memory-stream load; 100 / 150 us no better
+struct prewake_cfg {
+    std::chrono::microseconds lead, hold;
+};
+const prewake_cfg& prewake() {
+    static const prewake_cfg c = [] {
+        const char* l = getenv("INKLING2_V8_PREWAKE_US");
+        const char* h = getenv("INKLING2_V8_PREWAKE_HOLD_US");
+        const int lead = l ? std::atoi(l) : 50;
+        return prewake_cfg{std::chrono::microseconds(lead), std::chrono::microseconds(h ? std::atoi(h) : 2 * lead + 100)};
+    }();
+    return c;
+}
+
+/// \brief INKLING2_V8_FUSE=0: the steps after a controller in regions of their own (A/B)
+bool fuse_on() {
+    static const bool on = !getenv("INKLING2_V8_FUSE") || std::atoi(getenv("INKLING2_V8_FUSE")) != 0;
+    return on;
+}
 }   // namespace
 
 // ---- mix configurations (the fused engine's, for 8 rows: pass 0 only so far)
@@ -732,6 +771,12 @@ void inkling2_verify8::add_hcopy(int j) {
 bool inkling2_verify8::submit(prep_t& pr, int stages) {
     const auto t1 = std::chrono::steady_clock::now();
     pr.run.start();
+    // the host region after the run: its workers woken shortly before the run's expected end (not for the expert rounds:
+    // their host experts run on the workers during the run)
+    const prewake_cfg& pw = prewake();
+    if (pw.lead.count() > 0 && stages != ST_EXP && stages != ST_HR && this->ema_run[stages & 511] > 0)
+        if (inkling2_pool::pool* pp = inkling2_pool::get())
+            pp->prewake(t1 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(this->ema_run[stages & 511])) - pw.lead, pw.hold);
     if (this->chain) {
         int nj, ns;
         if (next_seg(pr.j, pr.stages, nj, ns)) this->pend = prepare(nj, ns);   // overlaps the run
@@ -751,6 +796,9 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
     this->n_run++;
     this->t_by[stages & 511] += std::chrono::duration<double, std::milli>(t2 - t1).count();
     this->n_by[stages & 511]++;
+    double& em = this->ema_run[stages & 511];
+    const double d = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    em = em > 0 ? em + 0.25 * (d - em) : d;
     return true;
 }
 
@@ -903,16 +951,20 @@ void inkling2_verify8::host_attn_ctrl(int j) {
                 jb[k].y[t] = ys.data() + ((size_t)k * NB + t) * D;
             }
         }
-        control_norm_rows(jb, 3, NB);
         const float* y0 = ys.data();
-        inkling2_pool::for_static(NB * 3, [&](int64_t q) {
+        auto to_x = [&](int64_t q) {
             const int t = (int)(q / 3), k = (int)(q % 3);
             const float* y = y0 + ((size_t)k * NB + t) * D;
             for (int i = 0; i < 36; i++) {
                 u16* d = (u16*)(io_ + this->XR + (size_t)k * XRS + (size_t)i * 1024 + (size_t)t * 128);
                 for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
             }
-        });
+        };
+        if (fuse_on()) control_norm_rows(jb, 3, NB, [&](const inkling2_pool::team& tm) { tm.for_static(NB * 3, to_x); });
+        else {
+            control_norm_rows(jb, 3, NB);
+            inkling2_pool::for_static(NB * 3, to_x);
+        }
     } else {
 #pragma omp parallel for schedule(static) collapse(2)
     for (int t = 0; t < NB; t++)
@@ -938,8 +990,8 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
     if (this->hroute || this->hrcheck) this->hs.xr.resize((size_t)NB * D);
     static const bool rows = getenv("INKLING2_V8_CTRL_ROWS") != nullptr;
     static thread_local std::vector<float> ys((size_t)NB * D);
+    ctrl_rows jb;
     if (!rows) {
-        ctrl_rows jb;
         jb.c = &L.ctrl[3];
         jb.g = L.ffn_norm;
         for (int t = 0; t < NB; t++) {
@@ -947,10 +999,9 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
             jb.m[t] = (const float*)(io_ + msg(t, I.il, 3));
             jb.y[t] = ys.data() + (size_t)t * D;
         }
-        control_norm_rows(&jb, 1, NB);
     }
     float* const y0 = ys.data();
-    inkling2_pool::for_static(NB, [&](int64_t tt) {
+    auto to_x = [&](int64_t tt) {
         const int t = (int)tt;
         float* y = y0 + (size_t)t * D;
         if (rows) control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
@@ -965,7 +1016,22 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
                 l[c] = f2bf(v - bf2f(h[c]));
             }
         }
-    });
+    };
+    if (rows) inkling2_pool::for_static(NB, to_x);
+    else if (!fuse_on()) {
+        control_norm_rows(&jb, 1, NB);
+        inkling2_pool::for_static(NB, to_x);
+    } else {
+        // the router logits from y (== the xr copy); host_route() then only takes the top 8 + the union
+        const bool rt = this->hroute;
+        hshare& H = this->hs;
+        control_norm_rows(&jb, 1, NB, [&](const inkling2_pool::team& tm) {
+            tm.for_static(NB, to_x);
+            if (!rt) return;
+            tm.for_static(NE, router_dot{L.router, y0, H.rlg});
+        });
+        H.routed = rt;
+    }
     sync_range(this->R8H + X_OFF, 2 * 36864);
     sync_range(this->X8 + X_OFF, 36864);
 }
@@ -1052,18 +1118,11 @@ void inkling2_verify8::host_route(int j) {
                 for (int c = 0; c < 64; c++) H.xr[(size_t)t * D + 64 * i + c] = bf2f(h[c]) + bf2f(l[c]);
             }
     }
-    static thread_local float lg[NB * NE];
-    const float* X = H.xr.data();
-    float* lgp = lg;
-    inkling2_pool::for_static(NE, [&](int64_t e) {
-        const float* w = L.router + (size_t)e * D;
-        for (int t = 0; t < NB; t++) {
-            const float* x = X + (size_t)t * D;
-            float a = 0;
-            for (int c = 0; c < D; c++) a += w[c] * x[c];
-            lgp[t * NE + e] = a;
-        }
-    });
+    // else the ffn controller's step computed the logits. The top 8 stays here, serial and as written: under -ffast-math a
+    // copy of it elsewhere compiles to another sum order / scaling of w (not bit-identical)
+    if (!H.routed || I.pass == 0) inkling2_pool::for_static(NE, router_dot{L.router, H.xr.data(), H.rlg});
+    H.routed = false;
+    const float* lg = H.rlg;
     H.nt = 0;
     int ovf = 0;
     for (int t = 0; t < NB; t++) {

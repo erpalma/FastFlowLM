@@ -102,6 +102,7 @@ public:
     int n_run = 0;
     double t_by[512] = {};   // per run kind, keyed by the stage mask
     int n_by[512] = {};
+    double ema_run[512] = {};   // per run kind, the run's duration (ms, moving average): the pool's prewake target
     size_t mhv(int j, int site, int kind, int t) const { return this->MHV + ((((size_t)j * 2 + site) * 2 + kind) * NB + t) * 128; }
     size_t ahv(int j, int t, int g) const { return this->AHV + (((size_t)j * NB + t) * 8 + g) * 128; }
     size_t st(int t) const { return this->STV + (size_t)t * SR; }
@@ -164,6 +165,8 @@ private:
         int ids[64], uni[64], nt = 0;   // host routing: per row the top 8, the union U[0 .. nt), nt <= 8 R_ROUNDS
         float wts[64];
         std::vector<float> xr;          // [NB][D] the router's x
+        float rlg[NB * inkling2_host::NE];   // the router's logits [row][expert]
+        bool routed = false;            // the ffn controller's step computed rlg: host_route() skips the router
     } hs;
     void add_Z();
     struct prep_t {
