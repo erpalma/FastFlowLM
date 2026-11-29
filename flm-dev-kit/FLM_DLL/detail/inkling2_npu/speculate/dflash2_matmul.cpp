@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include <immintrin.h>
 #include <omp.h>
 
 namespace dflash2 {
@@ -36,7 +37,11 @@ namespace {
 constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_PROJ8 = 8, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
-uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
+// 64 floats (times s) -> bf16, rounded to nearest even
+void f2bf64(const float* x, uint16_t* d, float s = 1.0f) {
+    const __m512 vs = _mm512_set1_ps(s);
+    for (int i = 0; i < 64; i += 16) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), (__m256i)_mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_loadu_ps(x + i), vs)));
+}
 
 // A run that does not complete leaves cores stalled; tearing its hw context down right away can wedge amdxdna
 ert_cmd_state wait_run(xrt::run& run, int ms) {
@@ -380,9 +385,12 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
         for (int t = 0; t < 8; t++) h[4 + t] = L[t];
         uint16_t* xq = (uint16_t*)(ch + X_OFF);
         for (int hl = 0; hl < 4; hl++)
-            for (int k = 0; k < 128; k++)
-                for (int t = 0; t < 8; t++)
-                    xq[((size_t)(hl * 2 + k / 64) * 8 + t) * 64 + k % 64] = t < T ? f2bf(Q[(size_t)t * A_QD + (4 * g + hl) * 128 + k] * qscale) : (uint16_t)0;
+            for (int kk = 0; kk < 2; kk++)
+                for (int t = 0; t < 8; t++) {
+                    uint16_t* d = xq + ((size_t)(hl * 2 + kk) * 8 + t) * 64;
+                    if (t < T) f2bf64(Q + (size_t)t * A_QD + (4 * g + hl) * 128 + 64 * kk, d, qscale);
+                    else std::memset(d, 0, 128);
+                }
         s.a_wt.sync_range_to_device_exact(((size_t)layer * NCH + c) * A_CU * UNIT, (size_t)(X_OFF + 8192));
     }
     const size_t yc = (size_t)A_YU * YU;
@@ -451,7 +459,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     for (int sl = 0; sl < mx.nsl; sl++) {
         std::fill(xs.begin(), xs.end(), (uint16_t)0);
         for (int t = 0; t < T; t++)
-            for (int k = 0; k < mx.ks; k++) xs[((size_t)(k / 64) * 8 + t) * 64 + k % 64] = f2bf(X[(size_t)t * mx.K + (size_t)sl * mx.ks + k]);
+            for (int j = 0; j < mx.ks / 64; j++) f2bf64(X + (size_t)t * mx.K + (size_t)sl * mx.ks + 64 * j, &xs[((size_t)j * 8 + t) * 64]);
         for (int c = 0; c < NCH; c++) {
             const size_t at = mx.off + (size_t)c * mx.ch_bytes + (size_t)sl * ((size_t)mx.hdr + (size_t)mx.npc * mx.ncb) * UNIT + X_OFF;
             std::memcpy(s.wt.data() + at, xs.data(), xs.size() * 2);
@@ -518,7 +526,11 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
         h[0] = OP_PROJ8; h[1] = v[1]; h[2] = kc / 256; h[3] = 1;
         uint16_t* xs = (uint16_t*)(at + X_OFF);
         for (int t = 0; t < 8; t++)
-            for (int k = 0; k < kc; k++) xs[((size_t)(k / 64) * 8 + t) * 64 + k % 64] = t < T ? f2bf(X[(size_t)t * mx.K + k0 + k]) : (uint16_t)0;
+            for (int j = 0; j < kc / 64; j++) {
+                uint16_t* d = xs + ((size_t)j * 8 + t) * 64;
+                if (t < T) f2bf64(X + (size_t)t * mx.K + k0 + 64 * j, d);
+                else std::memset(d, 0, 128);
+            }
         s.io.sync_range_to_device_exact(s.x_base + v[2], (size_t)X_OFF + (size_t)kc * 16);
     }
     const auto t1 = std::chrono::steady_clock::now();
