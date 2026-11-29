@@ -61,7 +61,7 @@ constexpr int ST_M = 384, ST_L = 416, ST_ROW = 448;
 constexpr int X_RING = X_ST + NR * ST_ROW;        // the conv ring, 4 x 256
 constexpr int X_KE = X_RING + 1024;               // the rows' k records, bf16 [NR][128] (r slices before)
 constexpr int X_VE = X_KE + 256;                  // the rows' v records, bf16 [NR][128]
-constexpr int X_INK = X_VE + 256;                 // the rows' k records as a unit (K layout), v taps before
+constexpr int X_INK = X_VE + 256 + 16;            // the rows' k records as a unit (K layout, 128 B aligned for qk_dot), v taps before
 constexpr int X_SH = X_INK + 512;                 // rescale factors 32 | P as bf16 [8][4] 16 | misc [NR][48]: sinks (4 heads, 0 for the 4th, repeated 8 times) | k dyn 4 | v dyn 4
 constexpr int SH_CV = 0, SH_P = 32, SH_MISC = 48, SH_TAU = 240, X_END = X_SH + 244;
 constexpr int OP_RMS = 16, OP_ATTN = 17, OP_MIX = 18, OP_CTOUT = 19;
@@ -374,6 +374,13 @@ __attribute__((always_inline)) aie::vector<float, 8> row_sums(v64accfloat acc) {
     const auto [z0, z1] = aie::interleave_unzip(z.extract<8>(0), z.extract<8>(1), 1);
     return aie::add(z0, z1);
 }
+// the [8 rows][4 (head, 0)] dots out of the 3 heads' [8 rows][8 dims] accumulators
+__attribute__((noinline)) v32 dots_out(v64accfloat s0, v64accfloat s1, v64accfloat s2) {
+    const auto [a0, a1] = aie::interleave_zip(row_sums(s0), row_sums(s1), 1);
+    const auto [b0, b1] = aie::interleave_zip(row_sums(s2), aie::zeros<float, 8>(), 1);
+    const auto [c0, c1] = aie::interleave_zip(aie::concat(a0, a1), aie::concat(b0, b1), 2);
+    return aie::concat(c0, c1);
+}
 __attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int n0, int n, int ts) {   // U: t unaligned (rows of 16 B), the chunks one half (2 HSZ bf16) apart
     v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
     AIE_LOOP_MIN_ITERATION_COUNT(2)
@@ -387,10 +394,33 @@ __attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int
         s1 = ::mac_elem_64(kk, q_rows(q + 3 * qs, ch), s1);
         s2 = ::mac_elem_64(kk, q_rows(q + 5 * qs, ch), s2);
     }
-    const auto [a0, a1] = aie::interleave_zip(row_sums(s0), row_sums(s1), 1);
-    const auto [b0, b1] = aie::interleave_zip(row_sums(s2), aie::zeros<float, 8>(), 1);
-    const auto [c0, c1] = aie::interleave_zip(aie::concat(a0, a1), aie::concat(b0, b1), 2);
-    return aie::concat(c0, c1);
+    return dots_out(s0, s1, s2);
+}
+// rows_dot of a unit's K (aligned, the 16 chunks 64 bf16 apart) with q (hi, lo rows DH apart)
+__attribute__((noinline)) v32 qk_dot(const bf16* __restrict q, const bf16* __restrict t) {
+    v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
+    for (int h = 0; h < DH / 16; h++) {
+        const bf16* qg = q + 32 * (h >> 1);
+        const aie::vector<int32, 16> q0 = aie::load_v<32>(qg).cast_to<int32>(), q1 = aie::load_v<32>(qg + DH).cast_to<int32>(),
+                                     q2 = aie::load_v<32>(qg + 2 * DH).cast_to<int32>(), q3 = aie::load_v<32>(qg + 3 * DH).cast_to<int32>(),
+                                     q4 = aie::load_v<32>(qg + 4 * DH).cast_to<int32>(), q5 = aie::load_v<32>(qg + 5 * DH).cast_to<int32>();
+        AIE_LOOP_UNROLL_FULL
+        for (int c = 0; c < 2; c++) {
+            const int e = 2 * (h & 1) + c;
+            const aie::vector<bf16, 64> kk = aie::load_v<64>(t + 64 * (2 * h + c));
+            auto qr = [&](aie::vector<int32, 16> x) __attribute__((always_inline)) {
+                const aie::vector<bf16, 32> y = aie::vector<int32, 16>(::broadcast_elem_128(x, e)).cast_to<bf16>();
+                return aie::concat(y, y);
+            };
+            s0 = ::mac_elem_64(kk, qr(q0), s0);
+            s1 = ::mac_elem_64(kk, qr(q2), s1);
+            s2 = ::mac_elem_64(kk, qr(q4), s2);
+            s0 = ::mac_elem_64(kk, qr(q1), s0);
+            s1 = ::mac_elem_64(kk, qr(q3), s1);
+            s2 = ::mac_elem_64(kk, qr(q5), s2);
+        }
+    }
+    return dots_out(s0, s1, s2);
 }
 
 // 2^t in bf16: n = t rounded, 2^(t - n) to degree 3 (error 1e-4) with bf16 products (t - n as hi + lo in the
@@ -462,7 +492,7 @@ __attribute__((noinline)) void attn_tail(float* st, float* sh, const bf16* v, in
 // online softmax of a row (state st) over one unit of records (K in u, V in v, nrec of them), scores in log2 units, tv the
 // rel bias, the lanes of im masked; P V into the row's accumulators
 __attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, const bf16* u, const bf16* v, v32 tv, uint32_t im, int nrec) {
-    const v32 sc = aie::select(aie::add(rows_dot(qb, DH, u, 0, DH / 8, 64), tv), aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(im));
+    const v32 sc = aie::select(aie::add(qk_dot(qb, u), tv), aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(im));
     const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(st + ST_M));
     if (!aie::gt(mx, aie::add(aie::load_v<32>(st + ST_M), 8.0f)).empty()) rescale(st, sh, mx);
     aie::store_v(sh + SH_CV, sc);   // (rescale's factors are dead here)
