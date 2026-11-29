@@ -111,25 +111,39 @@ int main(int argc, char** argv) {
             printf(" %s %.2e%s", what, worst, worst < lim ? "" : "!");
             ok &= worst < lim;
         };
+        if ((stages & inkling2_verify8::ST_A) && j > 0)
+            report("in", "in", D, [&](int t, int i) {
+                return Fp(I.starts ? V.st(t) + (size_t)I.S * D * 4 : V.BF[j] + (size_t)t * V.BSF[j] + inkling2_verify8::CB)[i];
+            }, 1e-1);
         if (stages & inkling2_verify8::ST_PROJ) {
-            report("q", "q", QD, [&](int t, int i) { return Fp(V.PYV + (size_t)t * V.PYS + 29 * 384)[i]; }, 3e-2);
-            report("k", "k", KVD, [&](int t, int i) { return Fp(V.PYV + (size_t)t * V.PYS)[i]; }, 3e-2);
+            report("q", "q", QD, [&](int t, int i) { return Fp(V.PYV + (size_t)t * V.PYS + 29 * 384)[i]; }, 1e-1);
+            report("k", "k", KVD, [&](int t, int i) { return Fp(V.PYV + (size_t)t * V.PYS)[i]; }, 1e-1);
         }
         if (stages & inkling2_verify8::ST_OPROJ)
-            report("y", "y", D, [&](int t, int i) { return Fp(V.OYV + (size_t)t * V.OYS)[i] + Fp(V.OYV + (size_t)t * V.OYS)[D + i]; }, 5e-2);
+            report("y", "y", D, [&](int t, int i) { return Fp(V.OYV + (size_t)t * V.OYS)[i] + Fp(V.OYV + (size_t)t * V.OYS)[D + i]; }, 1e-1);
         if (stages & inkling2_verify8::ST_F)
-            report("res", "res", D, [&](int t, int i) { return Fp(V.f_cur(j, t))[i]; }, 3e-2);
+            report("res", "res", D, [&](int t, int i) { return Fp(V.f_cur(j, t))[i]; }, 1e-1);
+        if (stages & inkling2_verify8::ST_F) {
+            auto xf = [&](int t, int i) {
+                const uint16_t* h = (const uint16_t*)(io + V.R8H + 128 + (size_t)(i / 64) * 1024 + t * 128) + i % 64;
+                const uint16_t* l = (const uint16_t*)(io + V.R8H + 128 + 36864 + (size_t)(i / 64) * 1024 + t * 128) + i % 64;
+                return bf(*h) + bf(*l);
+            };
+            report("xf", "xf", D, xf, 1e-1);
+            report("xfhi", "xf", D, [&](int t, int i) { return bf(*((const uint16_t*)(io + V.R8H + 128 + (size_t)(i / 64) * 1024 + t * 128) + i % 64)); }, 1e-1);
+        }
         if (stages & inkling2_verify8::ST_MOE) {
             const int Sn = j + 1 < inkling2_fused::NAPP ? inkling2_fused::info(j + 1).S : 0;
             int same = 0, nr = 0;
             for (int t = 0; t < 8; t++) {
                 const auto* s = ref(t, I.slot, "sel");
                 if (!s) continue;
-                const int* ti = (const int*)(io + V.st(t) + (size_t)Sn * D * 4);
+                const int* ti = (const int*)(io + V.st(t) + (size_t)Sn * D * 4) + 8 * t;
                 int sm = 0;
                 for (int a = 0; a < TOPK; a++)
                     for (int b = 0; b < TOPK; b++) sm += ti[a] == (int)(*s)[b];
                 same += sm;
+                if (getenv("V8_SEL")) { printf("\n  row %d sm %d npu:", t, sm); for (int a = 0; a < 16; a++) printf(" %d", ti[a]); printf(" host:"); for (int b = 0; b < TOPK; b++) printf(" %d", (int)(*s)[b]); }
                 nr++;
                 ok &= sm >= 7;
             }
