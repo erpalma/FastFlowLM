@@ -21,6 +21,7 @@
 
 #include "../inkling2_fused.hpp"
 #include "../inkling2_host.hpp"
+#include "../inkling2_lmh8.hpp"
 #include "../inkling2_prefill.hpp"
 #include "../inkling2_verify8.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -70,10 +71,12 @@ int main(int argc, char** argv) {
     F.load_state(m);
     int row_ids[8];
     decode_trace = [](int slot, const char* tag, const float* x, int n) { trace[cur_row][{slot, tag}].assign(x, x + n); };
+    std::vector<std::vector<float>> hl(8);
     for (int t = 0; t < 8; t++) {
         cur_row = t;
         row_ids[t] = tok;
         m.run(&tok, 1, logits.data());
+        hl[t].assign(logits.begin(), logits.begin() + VOCAB);
         tok = (int)(std::max_element(logits.begin(), logits.begin() + VOCAB) - logits.begin());
     }
     decode_trace = nullptr;
@@ -168,6 +171,41 @@ int main(int argc, char** argv) {
             worst = std::max(worst, std::sqrt(e / s));
         }
         printf(" final %.2e\n", worst);
+    }
+    if (a1 + 1 == inkling2_fused::NAPP && dz) {
+        // the 8 rows' logits: the lm_head8 window (a guest of the verify overlay's context) vs the host's
+        std::string sw = argv[5];
+        sw = sw.substr(0, sw.rfind('/') + 1) + "inkling2_verify.switches";
+        inkling2_lmh8 L(&mgr, argv[5], sw, m.w().lm_head);
+        std::vector<float> nl((size_t)8 * VOCAB);
+        const int iters = getenv("V8_LMH_ITERS") ? atoi(getenv("V8_LMH_ITERS")) : 1;
+        double best = 1e9;
+        for (int it = 0; it < iters; it++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            L.start((const uint16_t*)(V.io_data() + V.XZV), 8, D);
+            L.finish(nl.data(), VOCAB);
+            best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        int am_ok = 0;
+        double kmax = 0, kmean = 0;
+        for (int t = 0; t < 8; t++) {
+            const float* a = hl[t].data();
+            const float* b = nl.data() + (size_t)t * VOCAB;
+            const int ah = (int)(std::max_element(a, a + VOCAB) - a), bh = (int)(std::max_element(b, b + VOCAB) - b);
+            double ma = a[ah], mb = b[bh], za = 0, zb = 0;
+            for (int i = 0; i < VOCAB; i++) { za += std::exp(a[i] - ma); zb += std::exp(b[i] - mb); }
+            double kld = 0;
+            for (int i = 0; i < VOCAB; i++) {
+                const double pa = std::exp(a[i] - ma) / za;
+                if (pa > 1e-9) kld += pa * ((a[i] - ma - std::log(za)) - (b[i] - mb - std::log(zb)));
+            }
+            am_ok += ah == bh;
+            kmax = std::max(kmax, kld); kmean += kld / 8;
+            printf(" [%d: host %d npu %d kld %.2e]", t, ah, bh, kld);
+        }
+        printf("\nlogits: argmax equal %d/8, KLD mean %.3e max %.3e, window %.2f ms (x tiles %.1f, dev %.1f, decode %.1f ms per run)\n", am_ok, kmean, kmax, best,
+               1e3 * L.t_x / L.n, 1e3 * L.t_dev / L.n, 1e3 * L.t_dec / L.n);
+        ok &= am_ok == 8;
     }
     for (int b = 0; b < 128; b++)
         if (V.n_by[b]) printf("  steps %3d: %3d runs, %.3f ms/run\n", b, V.n_by[b], V.t_by[b] / V.n_by[b]);
