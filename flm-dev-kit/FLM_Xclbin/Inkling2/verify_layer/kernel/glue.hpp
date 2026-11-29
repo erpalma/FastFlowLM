@@ -381,8 +381,9 @@ __attribute__((noinline)) v32 dots_out(v64accfloat s0, v64accfloat s1, v64accflo
     const auto [c0, c1] = aie::interleave_zip(aie::concat(a0, a1), aie::concat(b0, b1), 2);
     return aie::concat(c0, c1);
 }
-// q.k of a unit's K (aligned, the 16 chunks 64 bf16 apart) with q (hi, lo rows DH apart) plus the rel bias: the window bt
-// (rows of 16 B, the 2 chunks bs apart) with r (hi, lo rows 32 apart): [8 records][4 (head, 0)]
+// q.k of a unit's K (aligned, the 16 chunks 64 bf16 apart) with q (the bf16 hi rows, 2 DH apart; K is bf16, so q's lo
+// part is not used) plus the rel bias: the window bt (rows of 16 B, the 2 chunks bs apart) with r (hi rows 64 apart):
+// [8 records][4 (head, 0)]
 __attribute__((noinline)) v32 qk_dot(const bf16* __restrict q, const bf16* __restrict t, const bf16* __restrict r, const bf16* __restrict bt, int bs) {
     v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
     for (int c = 0; c < 2; c++) {
@@ -390,15 +391,11 @@ __attribute__((noinline)) v32 qk_dot(const bf16* __restrict q, const bf16* __res
         s0 = ::mac_elem_64(kk, q_rows(r, c), s0);
         s1 = ::mac_elem_64(kk, q_rows(r + 64, c), s1);
         s2 = ::mac_elem_64(kk, q_rows(r + 128, c), s2);
-        s0 = ::mac_elem_64(kk, q_rows(r + 32, c), s0);
-        s1 = ::mac_elem_64(kk, q_rows(r + 96, c), s1);
-        s2 = ::mac_elem_64(kk, q_rows(r + 160, c), s2);
     }
     for (int h = 0; h < DH / 16; h++) {
         const bf16* qg = q + 32 * (h >> 1);
-        const aie::vector<int32, 16> q0 = aie::load_v<32>(qg).cast_to<int32>(), q1 = aie::load_v<32>(qg + DH).cast_to<int32>(),
-                                     q2 = aie::load_v<32>(qg + 2 * DH).cast_to<int32>(), q3 = aie::load_v<32>(qg + 3 * DH).cast_to<int32>(),
-                                     q4 = aie::load_v<32>(qg + 4 * DH).cast_to<int32>(), q5 = aie::load_v<32>(qg + 5 * DH).cast_to<int32>();
+        const aie::vector<int32, 16> q0 = aie::load_v<32>(qg).cast_to<int32>(), q2 = aie::load_v<32>(qg + 2 * DH).cast_to<int32>(),
+                                     q4 = aie::load_v<32>(qg + 4 * DH).cast_to<int32>();
         AIE_LOOP_UNROLL_FULL
         for (int c = 0; c < 2; c++) {
             const int e = 2 * (h & 1) + c;
@@ -410,9 +407,6 @@ __attribute__((noinline)) v32 qk_dot(const bf16* __restrict q, const bf16* __res
             s0 = ::mac_elem_64(kk, qr(q0), s0);
             s1 = ::mac_elem_64(kk, qr(q2), s1);
             s2 = ::mac_elem_64(kk, qr(q4), s2);
-            s0 = ::mac_elem_64(kk, qr(q1), s0);
-            s1 = ::mac_elem_64(kk, qr(q3), s1);
-            s2 = ::mac_elem_64(kk, qr(q5), s2);
         }
     }
     return dots_out(s0, s1, s2);
