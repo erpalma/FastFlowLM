@@ -7,8 +7,6 @@
 // buffers, with the partner's locks, then hands the partner back (see decode_core.cc).
 //
 // Tasks (header words after the op):
-//   OP_RMS   (glue_up only) [1] n (<= 2304; the mean is over 2304): x (n fp32) then g (n fp32) after the header -> y = x / rms(x) * g,
-//            n / 96 y units
 //   OP_ATTN  one KV head g of NR = 4 consecutive decode tokens at positions P .. P + 3 (glue_up of column g): [1] P,
 //            [2] global layer, [3] rows (4), [4] cache records streamed (those before P), [5] ring (SWA: record s holds
 //            the key with position = s mod 1024), [6] g, [8, 12) tau of the rows (fp32). Inputs: the rows' q_g, gate_g
@@ -177,6 +175,7 @@ __attribute__((noinline)) void conv_head(float* out, const float* x0, const floa
 // sum (add) or max over the 8 records of [8][4]: every lane gets its head's value
 template <bool MAX> __attribute__((always_inline)) v32 over_records(v32 x) {
     v16 v = MAX ? aie::max(x.extract<16>(0), x.extract<16>(1)) : aie::add(x.extract<16>(0), x.extract<16>(1));
+    AIE_LOOP_UNROLL_FULL
     for (int r = 8; r >= 4; r >>= 1) {
         const v16 w = aie::shuffle_down_rotate(v, r);
         v = MAX ? aie::max(v, w) : aie::add(v, w);
@@ -377,6 +376,7 @@ __attribute__((always_inline)) aie::vector<float, 8> row_sums(v64accfloat acc) {
 }
 __attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int n0, int n, int ts) {   // U: t unaligned (rows of 16 B), the chunks one half (2 HSZ bf16) apart
     v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
+    AIE_LOOP_MIN_ITERATION_COUNT(2)
     for (int i = 0; i < n; i++) {
         const int ch = n0 + i;
         const aie::vector<bf16, 64> kk = aie::load_unaligned_v<64>(t + ts * i, 8);
@@ -417,16 +417,46 @@ inline v32 bias_win(const bf16* rt, const bf16* rb, int row) { return rows_dot(r
 __attribute__((noinline)) uint32_t bias_lanes(const float* a, int P, int u, int s0, int nk, int ring, v32& tv) {
     const bf16* rt = (const bf16*)(a + X_RB);
     const bf16* rb = (const bf16*)(a + X_RR) + 192 * u;
-    uint32_t m = 0;
-    for (int k = 0; k < KPU && s0 + k < nk; k++) {
-        const int age = ring ? ((P - 1 - s0 - k) & (REL_EXT - 1)) + 1 : P - s0 - k;   // P - the key's position
-        if (!ring || age + u < REL_EXT) m |= 15u << (4 * k);
-    }
     const int a0 = ring ? ((P - 1 - s0) & (REL_EXT - 1)) + 1 : P - s0, d0 = a0 + u;
+    uint32_t m = ~0u;   // a full unit, no ring wrap in it and every age (a0 - k) in the table: all lanes valid
+    if (s0 + KPU > nk || (ring && (a0 < KPU || d0 >= REL_EXT))) {
+        m = 0;
+        for (int k = 0; k < KPU && s0 + k < nk; k++) {
+            const int age = ring ? ((P - 1 - s0 - k) & (REL_EXT - 1)) + 1 : P - s0 - k;   // P - the key's position
+            if (!ring || age + u < REL_EXT) m |= 15u << (4 * k);
+        }
+    }
     tv = d0 - (KPU - 1) >= REL_EXT ? aie::zeros<float, 32>() : bias_win(rt, rb, REL_EXT - 1 - d0);
     // the ring wraps in this unit: the records after it are the oldest, their distances start at 1024 + u
     if (ring && a0 < KPU) tv = aie::select(tv, bias_win(rt, rb, -1 - u - a0), aie::mask<32>::from_uint32(~0u << (4 * a0)));
     return ~m;
+}
+
+// the tail of attn_unit (no calls, so its constants stay in registers): p = 2^(s - m) for the scores at sh + SH_CV, the sum,
+// P V into the row's accumulators
+__attribute__((noinline)) void attn_tail(float* st, float* sh, const bf16* v, int nrec) {
+    const v32 sc = aie::load_v<32>(sh + SH_CV);
+    // p = 2^(s - m) in bf16 (native exp2); the sum and P V use the same rounded p
+    const aie::vector<bf16, 32> ph = aie::select(exp2_p(aie::sub(sc, aie::load_v<32>(st + ST_M))), aie::zeros<bf16, 32>(),
+                                                 aie::lt(sc, 0.5f * NEG) | aie::mask<32>::from_uint32(0x88888888u));
+    aie::store_v(st + ST_L, aie::add(aie::load_v<32>(st + ST_L), over_records<false>(aie::accum<accfloat, 32>(ph).to_vector<float>())));
+    bf16* pp = (bf16*)(sh + SH_P);
+    aie::store_v(pp, ph);
+    // P V per half of the dims: the 3 heads' accumulators held, each V row loaded once (same per-lane order as head-major)
+    for (int hf = 0; hf < DH; hf += 64) {
+        v64accfloat o0 = aie::accum<accfloat, 64>(aie::load_v<64>(st + hf)), o1 = aie::accum<accfloat, 64>(aie::load_v<64>(st + DH + hf)),
+                    o2 = aie::accum<accfloat, 64>(aie::load_v<64>(st + 2 * DH + hf));
+        AIE_LOOP_MIN_ITERATION_COUNT(4)
+        for (int k = 0; k < nrec; k++) {
+            const aie::vector<bf16, 64> vv = aie::load_v<64>(v + DH * k + hf);
+            o0 = ::mac_elem_64(vv, aie::broadcast<bf16, 64>(pp[4 * k]), o0);
+            o1 = ::mac_elem_64(vv, aie::broadcast<bf16, 64>(pp[4 * k + 1]), o1);
+            o2 = ::mac_elem_64(vv, aie::broadcast<bf16, 64>(pp[4 * k + 2]), o2);
+        }
+        aie::store_v(st + hf, aie::accum<accfloat, 64>(o0).to_vector<float>());
+        aie::store_v(st + DH + hf, aie::accum<accfloat, 64>(o1).to_vector<float>());
+        aie::store_v(st + 2 * DH + hf, aie::accum<accfloat, 64>(o2).to_vector<float>());
+    }
 }
 
 // online softmax of a row (state st) over one unit of records (K in u, V in v, nrec of them), scores in log2 units, tv the
@@ -435,25 +465,8 @@ __attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, c
     const v32 sc = aie::select(aie::add(rows_dot(qb, DH, u, 0, DH / 8, 64), tv), aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(im));
     const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(st + ST_M));
     if (!aie::gt(mx, aie::add(aie::load_v<32>(st + ST_M), 8.0f)).empty()) rescale(st, sh, mx);
-    // p = 2^(s - m) in bf16 (native exp2); the sum and P V use the same rounded p
-    const aie::vector<bf16, 32> ph = aie::select(exp2_p(aie::sub(sc, aie::load_v<32>(st + ST_M))), aie::zeros<bf16, 32>(),
-                                                 aie::lt(sc, 0.5f * NEG) | aie::mask<32>::from_uint32(0x88888888u));
-    aie::store_v(st + ST_L, aie::add(aie::load_v<32>(st + ST_L), over_records<false>(aie::accum<accfloat, 32>(ph).to_vector<float>())));
-    bf16* pp = (bf16*)(sh + SH_P);
-    aie::store_v(pp, ph);
-    // P V: dims in lanes, p broadcast
-    for (int c = 0; c < 3; c++) {
-        float* ap = st + DH * c;
-        v64accfloat o0 = aie::accum<accfloat, 64>(aie::load_v<64>(ap)), o1 = aie::accum<accfloat, 64>(aie::load_v<64>(ap + 64));
-        for (int k = 0; k < nrec; k++) {
-            const aie::vector<bf16, 64> v0 = aie::load_v<64>(v + DH * k), v1 = aie::load_v<64>(v + DH * k + 64);
-            const aie::vector<bf16, 64> h = aie::broadcast<bf16, 64>(pp[4 * k + c]);
-            o0 = ::mac_elem_64(v0, h, o0);
-            o1 = ::mac_elem_64(v1, h, o1);
-        }
-        aie::store_v(ap, aie::accum<accfloat, 64>(o0).to_vector<float>());
-        aie::store_v(ap + 64, aie::accum<accfloat, 64>(o1).to_vector<float>());
-    }
+    aie::store_v(sh + SH_CV, sc);   // (rescale's factors are dead here)
+    attn_tail(st, sh, v, nrec);
 }
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 }  // namespace
@@ -524,17 +537,8 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
     const volatile int* h = (const volatile int*)cur;
     const int op = h[0], a1 = h[1];
 #if GLUE_UP
-    if (op == OP_RMS) {
-        const int n = a1;
-        float* const gw = a + 2304;
-        read((uint8*)a, 4 * n);
-        read((uint8*)gw, 4 * n);
-        give();
-        const v16 s = rsqrt_mean(dot_f32(a, a, n), 1.0f / 2304);
-        for (int i = 0; i < n; i += 16) aie::store_v(a + i, fmul(fmul(aie::load_v<16>(a + i), s), aie::load_v<16>(gw + i)));
-        write(a, n);
-    }
-    else if (op == OP_ATTN) {
+    if (op == OP_ATTN) {   // (OP_RMS is not used by the verify batch: dropped for program memory)
+
         const int P = a1, glob = h[2], nk = h[4], ring = h[5], g = h[6];
         float* const sh = a + X_SH;
         aie::store_v(sh + SH_TAU, aie::load_v<4>((const float*)h + 8));   // the rows' log scales: the header is given back below
