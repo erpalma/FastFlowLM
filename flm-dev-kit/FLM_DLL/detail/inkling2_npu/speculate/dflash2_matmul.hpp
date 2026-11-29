@@ -37,6 +37,7 @@ public:
     struct matrix_stats { long long runs = 0; double dev = 0, prep = 0, bytes = 0; int N = 0, K = 0; double sync = 0; };   // sync: of dev, the output read-back
     matrix_stats stats(int id) const;
     void reset_stats();   //!< all counters (per matrix, totals, attention) to zero
+    void count_stats(bool on);   //!< off: runs leave the counters alone (untimed warm-up runs)
     int matrices() const;
     double seconds_attn() const;   //!< attn_ctx(): wall seconds
     long long attn_runs() const;

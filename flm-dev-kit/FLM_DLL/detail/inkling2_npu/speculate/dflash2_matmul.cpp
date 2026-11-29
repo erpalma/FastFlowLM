@@ -46,6 +46,21 @@ void f2bf64(const float* x, uint16_t* d, float s = 1.0f) {
 // A run that does not complete leaves cores stalled; tearing its hw context down right away can wedge amdxdna
 ert_cmd_state wait_run(xrt::run& run, int ms) {
     ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
+    // spin on the state for up to 20 ms (the runs take 0.1 - 3 ms; the interrupt wake-up costs ~0.03 ms a run),
+    // then the blocking wait below; DFLASH2_POLL=0 waits on the interrupt only
+    static const bool poll = [] { const char* e = std::getenv("DFLASH2_POLL"); return !(e && e[0] == '0'); }();
+    if (poll) {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            for (;;) {
+                st = run.state();
+                if (st == ERT_CMD_STATE_COMPLETED) return st;
+                if (st != ERT_CMD_STATE_NEW && st != ERT_CMD_STATE_QUEUED && st != ERT_CMD_STATE_RUNNING && st != ERT_CMD_STATE_SUBMITTED) break;
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(20)) break;
+                _mm_pause();
+            }
+        } catch (const std::exception& e) { std::fprintf(stderr, "dflash2 npu: state: %s\n", e.what()); }
+    }
     try { st = run.wait(std::chrono::milliseconds(ms)); } catch (const std::exception& e) { std::fprintf(stderr, "dflash2 npu: wait: %s\n", e.what()); }
     if (st != ERT_CMD_STATE_COMPLETED) {
         if (FILE* f = std::getenv("INKLING2_SUSPECT_FILE") ? std::fopen(std::getenv("INKLING2_SUSPECT_FILE"), "w") : nullptr) {
@@ -109,6 +124,7 @@ struct npu_matmul::impl {
     buffer<uint8_t> io, wt;
     size_t wt_bytes = 0, io_bytes = 0, x_bytes = 0;
     bool committed = false;
+    bool counting = true;   // count_stats()
     double t_pre = 0, t_seq = 0, t_dev = 0;
     double secs = 0, wbytes = 0;
     long long nruns = 0;
@@ -153,6 +169,7 @@ double npu_matmul::attn_run_bytes() const { return p_->n_attn ? p_->b_attn / p_-
 double npu_matmul::seconds_attn() const { return p_->t_attn; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
 int npu_matmul::matrices() const { return (int)p_->m.size(); }
+void npu_matmul::count_stats(bool on) { p_->counting = on; }
 void npu_matmul::reset_stats() {
     impl& s = *p_;
     s.t_pre = s.t_seq = s.t_dev = s.secs = s.wbytes = s.t_attn = s.b_attn = 0;
@@ -444,9 +461,11 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
                     o[n] = w0 * y0[u] + w1 * y1[u];
                 }
             }
-    s.n_attn++;
-    s.b_attn += (double)NCH / 2 * (2 * A_HDRU + 24 * (nbk[0] + nbk[1])) * UNIT;   // header + Q, 8 K + 16 K / V^T units per block
-    s.t_attn += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (s.counting) {
+        s.n_attn++;
+        s.b_attn += (double)NCH / 2 * (2 * A_HDRU + 24 * (nbk[0] + nbk[1])) * UNIT;   // header + Q, 8 K + 16 K / V^T units per block
+        s.t_attn += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
 }
 
 void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
@@ -511,14 +530,16 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
     // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices
     const auto t3 = std::chrono::steady_clock::now();
-    s.t_pre += std::chrono::duration<double>(t1 - t0).count();
-    s.t_seq += std::chrono::duration<double>(t2 - t1).count();
-    s.t_dev += std::chrono::duration<double>(t3 - t2).count();
-    mx.dev += std::chrono::duration<double>(t3 - t2).count();
-    mx.sync += std::chrono::duration<double>(t3 - t2s).count();
-    mx.prep += std::chrono::duration<double>(t1 - t0).count();
-    mx.runs++;
-    mx.bytes += (double)mx.ch_bytes * NCH;
+    if (s.counting) {
+        s.t_pre += std::chrono::duration<double>(t1 - t0).count();
+        s.t_seq += std::chrono::duration<double>(t2 - t1).count();
+        s.t_dev += std::chrono::duration<double>(t3 - t2).count();
+        mx.dev += std::chrono::duration<double>(t3 - t2).count();
+        mx.sync += std::chrono::duration<double>(t3 - t2s).count();
+        mx.prep += std::chrono::duration<double>(t1 - t0).count();
+        mx.runs++;
+        mx.bytes += (double)mx.ch_bytes * NCH;
+    }
     const float* y = (const float*)s.io.data();
     for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
     for (int c = 0; c < NCH; c++)
@@ -532,9 +553,11 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
                         for (int t = 0; t < T; t++) Y[(size_t)t * ldy + row] += u[8 * r + t];
                     }
                 }
-    s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    s.nruns++;
-    s.wbytes += (double)mx.ch_bytes * NCH;
+    if (s.counting) {
+        s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        s.nruns++;
+        s.wbytes += (double)mx.ch_bytes * NCH;
+    }
 }
 
 void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
@@ -599,17 +622,21 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
         }
     size_t wb = 0;
     for (int c = 0; c < NCH; c++) wb += mx.wlen[c];
-    s.t_pre += std::chrono::duration<double>(t1 - t0).count();
-    s.t_seq += std::chrono::duration<double>(t2 - t1).count();
-    s.t_dev += std::chrono::duration<double>(t3 - t2).count();
-    mx.dev += std::chrono::duration<double>(t3 - t2).count();
-    mx.sync += std::chrono::duration<double>(t3 - t2s).count();
-    mx.prep += std::chrono::duration<double>(t1 - t0).count();
-    mx.runs++;
-    mx.bytes += (double)wb;
-    s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    s.nruns++;
-    s.wbytes += (double)wb;
+    if (s.counting) {
+        s.t_pre += std::chrono::duration<double>(t1 - t0).count();
+        s.t_seq += std::chrono::duration<double>(t2 - t1).count();
+        s.t_dev += std::chrono::duration<double>(t3 - t2).count();
+        mx.dev += std::chrono::duration<double>(t3 - t2).count();
+        mx.sync += std::chrono::duration<double>(t3 - t2s).count();
+        mx.prep += std::chrono::duration<double>(t1 - t0).count();
+        mx.runs++;
+        mx.bytes += (double)wb;
+    }
+    if (s.counting) {
+        s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        s.nruns++;
+        s.wbytes += (double)wb;
+    }
 }
 
 }  // namespace dflash2

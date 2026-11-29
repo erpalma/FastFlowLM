@@ -20,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../inkling2_host.hpp"
@@ -252,7 +253,7 @@ static int spec(int argc, char** argv) {
         std::vector<float> X((size_t)8 * 9216, 0.5f), Y((size_t)8 * 65536);
         const char* nm[6] = {"qkv", "o", "gu", "down", "adyn", "mdyn"};
         std::vector<double> ts[6];
-        for (int it = 0; it < 20; it++)
+        for (int it = 0; it < 20; it++) {
             for (int l = 0; l < 5; l++)
                 for (int k : {4, 0, 1, 5, 2, 3}) {
                     const int c = std::getenv("DFLASH2_SEQ_SAME") ? k : 6 * l + k;   // SAME: layer 0's copies only
@@ -260,6 +261,8 @@ static int spec(int argc, char** argv) {
                     npu->run(c, X.data(), 8, Y.data(), 65536);
                     ts[k].push_back(since(t0) * 1e3);
                 }
+            if (const char* e = std::getenv("DFLASH2_SEQ_IDLE_MS")) std::this_thread::sleep_for(std::chrono::microseconds((long)(1e3 * std::atof(e))));   // NPU idle (the host verify)
+        }
         for (int k = 0; k < 6; k++) {
             std::sort(ts[k].begin(), ts[k].end());
             std::printf("bench_seq %-5s: min %.3f median %.3f ms\n", nm[k], ts[k][0], ts[k][ts[k].size() / 2]);
@@ -382,6 +385,13 @@ static int spec(int argc, char** argv) {
         if (npu && std::getenv("DFLASH2_WARM")) {   // one dummy run first (the NPU idles during the host verify); not timed
             static std::vector<float> wx((size_t)8 * D, 0.f), wy((size_t)8 * 1024);
             npu->run(4, wx.data(), 8, wy.data(), 1024);
+        }
+        if (npu && std::getenv("DFLASH2_WARM_MS")) {   // keep the NPU busy n ms first, as the NPU verify would; not counted
+            static std::vector<float> wx((size_t)8 * D, 0.f), wy((size_t)8 * 13824);   // gate+up of layer 0
+            const double ms = std::atof(std::getenv("DFLASH2_WARM_MS"));
+            npu->count_stats(false);
+            for (const auto tw = clk::now(); since(tw) * 1e3 < ms;) npu->run(2, wx.data(), 8, wy.data(), 13824);
+            npu->count_stats(true);
         }
         auto t0 = clk::now();
         // context = taps of every position below the anchor
