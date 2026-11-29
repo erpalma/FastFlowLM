@@ -375,6 +375,8 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             _up_lock_release(TK_CONS);
             _up_lock_acquire(TK_DONE);
             mem_barrier();
+            // header word 1 = copies of the 3 y units (one per row's A-mix stream; 0: one)
+            for (int rp = 0, nrp = a1 > 0 ? a1 : 1; rp < nrp; rp++) {
             float* y = y_get();
             for (int i = 0; i < 64; i += 16) aie::store_v((int32_t*)y + i, aie::load_v<16>(tkb + TK_IDS + i));
             ((int32_t*)y)[64] = tkb[TK_NU];
@@ -386,6 +388,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             y = y_get();
             for (int i = 0; i < 48; i += 16) aie::store_v((int32_t*)y + i, aie::load_v<16>(tkb + TK_UNION + i));
             y_put();
+            }
             mem_barrier();
             _up_lock_release(TK_PROD);
 #endif
