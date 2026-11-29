@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <functional>
 #include <thread>
+#include <vector>
 
 #if !defined(FLM_USE_HRX)
 #include "launch/txn/elf.hpp"
@@ -36,6 +37,7 @@ constexpr size_t PS = (size_t)93 * YU * 4;
 constexpr size_t EY_ROW = (size_t)96 * 12 * YU * 4;   // the experts' y gather of one row (bytes)
 constexpr size_t P3 = (size_t)3 * YU * 4 + EY_ROW;     // pre 3 prefix: top-k units, then the gather
 
+bool batt_on() { static const bool b = !std::getenv("V8_BATT") || std::atoi(std::getenv("V8_BATT")) != 0; return b; }   // batched attention (4 rows per task)
 size_t up(size_t x) { return (x + 4095) / 4096 * 4096; }
 float bf2f(u16 v) { uint32_t u = (uint32_t)v << 16; float f; memcpy(&f, &u, 4); return f; }
 u16 f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (u16)(u >> 16); }
@@ -281,7 +283,18 @@ void inkling2_verify8::begin(const int* ids) {
             hdr_mix(mhv(j, 0, 0, t), Ap, t, rep + own);
             hdr_mix(mhv(j, 1, 0, t), Fp, t, rep);
             const int pp = p0 + t;
-            const float tau = I.glob ? (float)(1.0 + LOG_SCALE_ALPHA * std::log(std::max(1.0, (pp + 1) / (double)LOG_SCALE_FLOOR))) : 1.0f;
+            auto tau_of = [&](int q) { return I.glob ? (float)(1.0 + LOG_SCALE_ALPHA * std::log(std::max(1.0, (q + 1) / (double)LOG_SCALE_FLOOR))) : 1.0f; };
+            if (batt_on()) {   // one task per head and 4 rows: [1] first position, [4] cached keys, [8 .. 11] the rows' log scales
+                if (t % 4) continue;
+                for (int g = 0; g < NKV; g++) {
+                    int* h = (int*)(io_ + ahv(j, t, g));
+                    memset(h, 0, 128);
+                    h[0] = OP_ATTN; h[1] = pp; h[2] = I.glob; h[3] = 4; h[4] = I.glob ? pp : std::min(pp, SWA); h[5] = !I.glob; h[6] = g;
+                    for (int u = 0; u < 4; u++) { const float tu = tau_of(pp + u); memcpy(h + 8 + u, &tu, 4); }
+                }
+                continue;
+            }
+            const float tau = tau_of(pp);
             for (int g = 0; g < NKV; g++) {
                 int* h = (int*)(io_ + ahv(j, t, g));
                 memset(h, 0, 128);
@@ -489,6 +502,49 @@ void inkling2_verify8::add_attn(int j) {
     int arg;
     size_t W0, rs;
     this->F.region(I.slot, arg, W0, rs);
+    if (batt_on()) {   // 2 tasks of 4 rows per head; the second reads the first's records from the cache
+        constexpr int NR = 4;
+        for (int t0 = 0; t0 < NB; t0 += NR) {
+            const int P = this->p + t0;
+            const int nk = I.glob ? P : std::min(P, SWA);
+            const size_t PYt0 = this->PYV + (size_t)t0 * PYS, Q0 = PYt0 + (size_t)QS * YU * 4, nu = (size_t)(nk + KPU - 1) / KPU;
+            struct bd { size_t addr; uint32_t sz[4], st[4]; int a; };
+            for (int stage = 0; stage < 2; stage++) {
+                int nb[NKV] = {};
+                for (int g = 0; g < NKV; g++) {
+                    const size_t rsg = W0 + g * rs;
+                    const size_t o_at = this->OXR + (size_t)(g / 4) * OXS + ((size_t)(g % 4) * 6 * 256 + (size_t)t0 * 32) * 4;
+                    // the stream out: the conv ring, then the rows' K and V (each split at a record unit boundary), then O
+                    std::vector<bd> L;
+                    L.push_back({rsg + RING, {1, 1, 1, 1024}, {0, 0, 0, 1}, arg});
+                    const int rec0 = I.glob ? P : P % SWA;
+                    for (int part = 0; part < 2; part++)
+                        for (int done = 0; done < NR;) {
+                            const int rc = (rec0 + done) % (I.glob ? (1 << 30) : SWA), n = std::min(NR - done, KPU - rc % KPU);
+                            const size_t ru = rsg + REC0 + (size_t)(rc / KPU) * UNIT;
+                            if (part == 0) L.push_back({ru + (size_t)(rc % KPU) * 16, {1, (uint32_t)n, 16, 4}, {0, 4, 32, 1}, arg});
+                            else L.push_back({ru + 2048 + (size_t)(rc % KPU) * 256, {1, 1, 1, (uint32_t)(64 * n)}, {0, 0, 0, 1}, arg});
+                            done += n;
+                        }
+                    L.push_back({o_at, {1, (uint32_t)NR, 6, 32}, {0, 32, 256, 1}, 0});
+                    const int lo = stage ? 4 : 0, hi = stage ? (int)L.size() : std::min(4, (int)L.size());
+                    nb[g] = std::max(0, hi - lo);
+                    for (int i = lo; i < hi; i++)
+                        s->npu_dma_memcpy_nd(4, L[i].a, S2MM, IT[g], npu_bd_id(4 + i - lo), it_channel_0, {0, 0, 0, (uint32_t)(L[i].addr / 4)},
+                                             {L[i].sz[0], L[i].sz[1], L[i].sz[2], L[i].sz[3]}, {L[i].st[0], L[i].st[1], L[i].st[2], L[i].st[3]});
+                    if (stage) continue;
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(0), it_channel_0, {0, 0, 0, (uint32_t)ahv(j, t0, g)}, {1, 1, 1, 128}, {0, 0, 0, 1});
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(1), it_channel_0, {0, 0, 0, (uint32_t)(Q0 + g * 1536)}, {1, NR, 2, 1536}, {0, (uint32_t)PYS, QD * 4, 1});
+                    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)PYt0}, {NR, 1, 3, 4096}, {(uint32_t)PYS, 0, 4096, 1});
+                    this->bacc += 128 + NR * (3072 + 12288) + REC0 + nu * UNIT;
+                    s->npu_dma_memcpy_nd(1, arg, MM2S, IT[g], npu_bd_id(3), it_channel_0, {0, 0, 0, (uint32_t)rsg}, {1, 1, 1, (uint32_t)(REC0 + nu * UNIT)}, {0, 0, 0, 1});
+                }
+                for (int g = 0; g < NKV; g++)
+                    for (int i = 0; i < nb[g]; i++) s->npu_dma_wait(IT[g], S2MM, it_channel_0);
+            }
+        }
+        return;
+    }
     for (int t = 0; t < NB; t++) {
         const int pp = this->p + t;
         const int nk = I.glob ? pp : std::min(pp, SWA), rec = I.glob ? pp : pp % SWA;

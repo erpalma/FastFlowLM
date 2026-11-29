@@ -9,14 +9,16 @@
 // Tasks (header words after the op):
 //   OP_RMS   (glue_up only) [1] n (<= 2304; the mean is over 2304): x (n fp32) then g (n fp32) after the header -> y = x / rms(x) * g,
 //            n / 96 y units
-//   OP_ATTN  one KV head g of a decode token at position p (glue_up of column g): [1] p, [2] global layer, [3] tau
-//            (fp32), [4] cache records streamed, [5] ring (SWA: record s holds the key with position = s mod 1024),
-//            [6] g. Inputs: q_g, gate_g (384 + 384 fp32); the projections' A block (K 1056, V 1056, R 384 rows,
-//            then MISC: sinks 24 | pad | k taps 32 | pad | v taps 32 | pad, 96 rows each); the head's static block
-//            (q_clip 384, rel_clip 48, k conv taps [4][128], v conv taps [4][128]); rel_bias 1024 x 16; the conv
-//            ring (4 rows of raw [k 128 | v 128], row p mod 4 = this token's); the cache records (K 128 | V 128
-//            bf16). Out (6 y units): this token's raw [k | v] (the ring row), its record, O_g (384 bf16) =
-//            softmax(q k / sqrt(128) + rel bias, sink) v * sigmoid(gate)
+//   OP_ATTN  one KV head g of NR = 4 consecutive decode tokens at positions P .. P + 3 (glue_up of column g): [1] P,
+//            [2] global layer, [3] rows (4), [4] cache records streamed (those before P), [5] ring (SWA: record s holds
+//            the key with position = s mod 1024), [6] g, [8, 12) tau of the rows (fp32). Inputs: the rows' q_g, gate_g
+//            (384 + 384 fp32 each); the rows' projections' A blocks (K 1056, V 1056, R 384 rows, then MISC: sinks 24 | pad |
+//            k taps 32 | pad | v taps 32 | pad, 96 rows each; 12288 B each); the head's static block (q_clip 384,
+//            rel_clip 48, k conv taps [4][128], v conv taps [4][128]); rel_bias 1024 x 16; the conv ring (4 rows of raw
+//            [k 128 | v 128], row p mod 4); the cache records (K 128 | V 128 bf16). Every row attends the cache (read
+//            once for all rows), then the rows of the pass before it and itself (their records built here). Out
+//            (24 y units): the ring (4 rows, slot order), the 4 records' k (bf16 128 each), v, then O_g of each row
+//            (384 bf16) = softmax(q k / sqrt(128) + rel bias, sink) v * sigmoid(gate)
 //   OP_MIX   (glue_dn only) a layer's glue on D = 2304 fp32: [1] prefix, [2] flags, [3] p, [4] S states, [5] nq
 //            queries, [6] out mode, [7] norm (1: one per query). Inputs in order: the S states; the prefix (0: cur;
 //            1: the top-k y unit then the 16 x 12 expert y units, cur = sum_e w_e y_e; 2: two halves, cur = sum);
@@ -45,34 +47,31 @@ constexpr int UNIT = 4736;
 constexpr int RING = 3;
 constexpr int X_OFF = 128;
 constexpr int Y_UNIT = 96;
+// OP_ATTN's stream: units 0 .. 12 header, the 4 rows' q / gate, the 4 rows' A blocks; then the slot's region: static (2 units),
+// rel bias (bf16 [2 halves][1024 rows (distance 1023 - row)][8], 7 units of 37 tiles), the conv ring (1 unit), the cache
+// records (KPU per unit: K as [16 chunks of 8 dims][KPU records][8] bf16, then V as [KPU records][128] bf16)
+constexpr int NR = 4, U_ST = 13, U_RB = 15, U_RING = 22, U_REC = 23, KPU = 8, HSZ = 4128;
+// OP_MIX scratch in a (floats)
+constexpr int DM = 2304, M_T = 5 * DM, M_SC = M_T + 768;   // states + cur, a 768 chunk, scalars (64)
+// OP_ATTN scratch in a (floats)
+constexpr int X_RB = 16;                          // rel bias per half: 8 zero rows (distances >= 1024), then the 1024 rows (bf16 x 8)
+constexpr int X_QB = X_RB + 2 * HSZ;              // q as bf16 [NR][3][hi, lo][128]
+constexpr int X_RR = X_QB + NR * 384;             // r as bf16 [NR][3][hi, lo][32] (16 used)
+constexpr int X_GF = X_RR + NR * 96;              // sigmoid(gate) as bf16 [NR][384]
+constexpr int X_ST = X_GF + NR * 192;             // per row: P V [3][128] | max [8][4] | sum [8][4]; before: raw k v rows, k taps, scratch
+constexpr int ST_M = 384, ST_L = 416, ST_ROW = 448;
+constexpr int X_RING = X_ST + NR * ST_ROW;        // the conv ring, 4 x 256
+constexpr int X_KE = X_RING + 1024;               // the rows' k records, bf16 [NR][128] (r slices before)
+constexpr int X_VE = X_KE + 256;                  // the rows' v records, bf16 [NR][128]
+constexpr int X_INK = X_VE + 256;                 // the rows' k records as a unit (K layout), v taps before
+constexpr int X_SH = X_INK + 512;                 // rescale factors 32 | P as bf16 [8][4] 16 | misc [NR][48]: sinks (4 heads, 0 for the 4th, repeated 8 times) | k dyn 4 | v dyn 4
+constexpr int SH_CV = 0, SH_P = 32, SH_MISC = 48, SH_TAU = 240, X_END = X_SH + 244;
 constexpr int OP_RMS = 16, OP_ATTN = 17, OP_MIX = 18, OP_CTOUT = 19;
 constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;   // the partner's locks
 constexpr int GL_GO = 8, GL_DONE = 9;
 constexpr float EPS = 1e-6f;
 constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG2E = 1.44269504088896341f, NEG = -1e30f;
 constexpr int DH = 128, NREL = 16, REL_EXT = 1024;
-// OP_ATTN's stream: units 0-3 header, q / gate, the A block; then the slot's region: static (2 units), rel bias
-// (bf16 [2 halves][1024 rows (distance 1023 - row)][8], 7 units of 37 tiles), the conv ring (1 unit), the cache records (KPU per unit:
-// K as [16 chunks of 8 dims][KPU records][8] bf16, then V as [KPU records][128] bf16)
-constexpr int U_ST = 4, U_RB = 6, U_RING = 13, U_REC = 14, KPU = 8, TPU = UNIT / 128, RB_TILES = 256;
-// OP_MIX scratch in a (floats)
-constexpr int DM = 2304, M_T = 5 * DM, M_SC = M_T + 768;   // states + cur, a 768 chunk, scalars (64)
-// OP_ATTN scratch in a (floats)
-constexpr int A_TAB = 0;                          // [1026][4]: rel bias of distance 1023 - row per head (log2 units); 1024: 0, 1025: NEG
-constexpr int A_QG = 4128;                        // q (384) then gate (384)
-constexpr int A_ST = 4896;                        // static block: q_clip 384, rel_clip 48, k taps 512, v taps 512
-constexpr int A_RING = 6368;                      // 4 x 256
-constexpr int A_OUT = 7392;                       // the ring row 256 | record 128 | O 192 (as y units)
-constexpr int A_BQ = 7968, A_BR = 8352;           // q as bf16 [3][hi, lo][128], r as bf16 [3][hi, lo][32] (16 used)
-constexpr int A_R = 8544;                         // 3 x 16
-constexpr int A_MISC = 8608;                      // sinks 3 | k taps 4 | v taps 4
-constexpr int A_KV = 8640;                        // conv outputs k, v (256)
-// OP_ATTN scratch in b (floats)
-constexpr int B_CUR = 0;                          // this token's record as a unit
-constexpr int B_ACC = 1024;                       // P V: [3][128]
-constexpr int B_M = 1408, B_L = 1440, B_TV = 1472, B_CV = 1504;   // [8][4] each: max, sum (per head c), rel bias, rescale
-constexpr int B_P = 1536;                         // P as bf16 [8][4]
-constexpr int B_TMP = 1568;                       // 768
 
 #if GLUE_UP
 inline void p_acquire(int id) { _up_lock_acquire(id); }
@@ -139,6 +138,17 @@ __attribute__((noinline)) void split_bf16(bf16* hi, bf16* lo, const float* x, in
     }
 }
 
+// the 3 heads' x (n floats each): l2 clip, then bf16 hi + lo into hi + 2 ls i, + ls
+__attribute__((noinline)) void clip_split(float* x, int n, float thr, v16 scale, bf16* hi, int ls) {
+    for (int i = 0; i < 3; i++) {
+        l2_clip(x + n * i, n, thr, scale);
+        split_bf16(hi + 2 * ls * i, hi + 2 * ls * i + ls, x + n * i, n);
+    }
+}
+// n floats (a multiple of 16)
+__attribute__((noinline)) void copyv(float* d, const float* s, int n) {
+    for (int i = 0; i < n; i += 16) aie::store_v(d + i, aie::load_v<16>(s + i));
+}
 // n floats to bf16
 __attribute__((noinline)) void to_bf16(bf16* d, const float* x, int n) {
     for (int i = 0; i < n; i += 16) aie::store_v(d + i, aie::accum<accfloat, 16>(aie::load_v<16>(x + i)).to_vector<bf16>());
@@ -155,40 +165,12 @@ v16 inv_f32(v16 x) {
 //   out = (x3 + sum_k (w_k + dyn_{3 - k}) x_k) * inv   (w_k: tap k of [4][128], x_0 the oldest)
 __attribute__((noinline)) void conv_head(float* out, const float* x0, const float* x1, const float* x2, const float* x3,
                                          const float* w, const float* dyn, float inv) {
-    const v16 d0 = aie::broadcast<float, 16>(dyn[3]), d1 = aie::broadcast<float, 16>(dyn[2]),
-              d2 = aie::broadcast<float, 16>(dyn[1]), d3 = aie::broadcast<float, 16>(dyn[0]);
+    const float* const xs[4] = {x0, x1, x2, x3};
     for (int c = 0; c < DH; c += 16) {
-        const v16 a3 = aie::load_v<16>(x3 + c);
-        aie::accum<accfloat, 16> acc(a3);
-        acc = aie::mac(acc, aie::add(aie::load_v<16>(w + c), d0), aie::load_v<16>(x0 + c));
-        acc = aie::mac(acc, aie::add(aie::load_v<16>(w + DH + c), d1), aie::load_v<16>(x1 + c));
-        acc = aie::mac(acc, aie::add(aie::load_v<16>(w + 2 * DH + c), d2), aie::load_v<16>(x2 + c));
-        acc = aie::mac(acc, aie::add(aie::load_v<16>(w + 3 * DH + c), d3), a3);
+        aie::accum<accfloat, 16> acc(aie::load_v<16>(x3 + c));
+        for (int k = 0; k < 4; k++)
+            acc = aie::mac(acc, aie::add(aie::load_v<16>(w + DH * k + c), aie::broadcast<float, 16>(dyn[3 - k])), aie::load_v<16>(xs[k] + c));
         aie::store_v(out + c, fmul(acc.to_vector<float>(), inv));
-    }
-}
-
-// rel bias rows of the KPU records from s0 (s0 < 0: this token as record 0, the rest masked): one load when the
-// distances run down inside 1 .. 1023 (rows up) or are all >= 1024 (0)
-__attribute__((noinline)) void gather_tv(float* a, float* b, int p, int s0, int nk, bool ring) {
-    const float* tab = a + A_TAB;
-    float* tv = b + B_TV;
-    if (s0 >= 0 && s0 + KPU <= nk) {
-        int d = p - s0;
-        if (ring) d &= REL_EXT - 1;
-        if (d - (KPU - 1) >= REL_EXT) { aie::store_v(tv, aie::zeros<float, 32>()); return; }
-        if (d - (KPU - 1) >= 1 && d < REL_EXT) { aie::store_v(tv, aie::load_unaligned_v<32>(tab + 4 * (REL_EXT - 1 - d), 4)); return; }
-    }
-    for (int k = 0; k < KPU; k++) {
-        int row;
-        if (s0 < 0) row = k == 0 ? REL_EXT - 1 : REL_EXT + 1;
-        else {
-            const int s = s0 + k;
-            int d = p - s;
-            if (ring) d &= REL_EXT - 1;
-            row = s >= nk || d == 0 ? REL_EXT + 1 : d >= REL_EXT ? REL_EXT : REL_EXT - 1 - d;
-        }
-        for (int c = 0; c < 4; c++) tv[4 * k + c] = tab[4 * row + c];
     }
 }
 
@@ -202,18 +184,18 @@ template <bool MAX> __attribute__((always_inline)) v32 over_records(v32 x) {
     return aie::concat(v, v);
 }
 
-// the max grew by more than 8 (log2): rescale sum and P V to m_new
-__attribute__((noinline)) void rescale(float* b, v32 m_new) {
-    const v32 d = aie::sub(aie::load_v<32>(b + B_M), m_new);
+// the max grew by more than 8 (log2): rescale sum and P V of a row (state st) to m_new
+__attribute__((noinline)) void rescale(float* st, float* sh, v32 m_new) {
+    const v32 d = aie::sub(aie::load_v<32>(st + ST_M), m_new);
     const v32 corr = aie::concat(exp2_v(d.extract<16>(0)), exp2_v(d.extract<16>(1)));
-    aie::store_v(b + B_CV, corr);
-    const v32 l = aie::load_v<32>(b + B_L);
-    aie::store_v(b + B_L, aie::concat(fmul(l.extract<16>(0), corr.extract<16>(0)), fmul(l.extract<16>(1), corr.extract<16>(1))));
+    aie::store_v(sh + SH_CV, corr);
+    const v32 l = aie::load_v<32>(st + ST_L);
+    aie::store_v(st + ST_L, aie::concat(fmul(l.extract<16>(0), corr.extract<16>(0)), fmul(l.extract<16>(1), corr.extract<16>(1))));
     for (int c = 0; c < 3; c++) {
-        const v16 f = aie::broadcast<float, 16>(b[B_CV + c]);
-        for (int i = DH * c; i < DH * c + DH; i += 16) aie::store_v(b + B_ACC + i, fmul(aie::load_v<16>(b + B_ACC + i), f));
+        const v16 f = aie::broadcast<float, 16>(sh[SH_CV + c]);
+        for (int i = DH * c; i < DH * c + DH; i += 16) aie::store_v(st + i, fmul(aie::load_v<16>(st + i), f));
     }
-    aie::store_v(b + B_M, m_new);
+    aie::store_v(st + ST_M, m_new);
 }
 
 #pragma clang attribute pop
@@ -393,11 +375,11 @@ __attribute__((always_inline)) aie::vector<float, 8> row_sums(v64accfloat acc) {
     const auto [z0, z1] = aie::interleave_unzip(z.extract<8>(0), z.extract<8>(1), 1);
     return aie::add(z0, z1);
 }
-__attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int n0, int n) {
+__attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int n0, int n, int ts) {   // U: t unaligned (rows of 16 B), the chunks one half (2 HSZ bf16) apart
     v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
     for (int i = 0; i < n; i++) {
         const int ch = n0 + i;
-        const aie::vector<bf16, 64> kk = aie::load_v<64>(t + 64 * i);
+        const aie::vector<bf16, 64> kk = aie::load_unaligned_v<64>(t + ts * i, 8);
         s0 = ::mac_elem_64(kk, q_rows(q, ch), s0);
         s1 = ::mac_elem_64(kk, q_rows(q + 2 * qs, ch), s1);
         s2 = ::mac_elem_64(kk, q_rows(q + 4 * qs, ch), s2);
@@ -428,24 +410,42 @@ __attribute__((always_inline)) aie::vector<bf16, 32> exp2_p(v32 t) {
     return acc32(aie::add(q.to_vector<float>().cast_to<int32>(), aie::upshift(n, 23)).cast_to<float>()).to_vector<bf16>();
 }
 
-// online softmax over one unit of KPU records (scores in log2 units, rel bias rows in tv); P V into b's accumulators
-__attribute__((noinline)) void attn_unit(const float* a, float* b, const bf16* u, int dbg) {
-    const v32 sc = aie::add((dbg & 1) ? aie::zeros<float, 32>() : rows_dot((const bf16*)(a + A_BQ), DH, u, 0, DH / 8), aie::load_v<32>(b + B_TV));
-    const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(b + B_M));
-    if (!aie::gt(mx, aie::add(aie::load_v<32>(b + B_M), 8.0f)).empty()) rescale(b, mx);
+// the rel bias (both halves) of the 8 records whose rows are row .. row + 7 of the table: [8 records][4 heads]
+inline v32 bias_win(const bf16* rt, const bf16* rb, int row) { return rows_dot(rb, 32, rt + 8 * (8 + row), 0, 2, 2 * HSZ); }
+
+// the rel bias tv of the records s0 .. s0 + 7 of the cache for row u (position P + u), and the mask of their invalid lanes
+__attribute__((noinline)) uint32_t bias_lanes(const float* a, int P, int u, int s0, int nk, int ring, v32& tv) {
+    const bf16* rt = (const bf16*)(a + X_RB);
+    const bf16* rb = (const bf16*)(a + X_RR) + 192 * u;
+    uint32_t m = 0;
+    for (int k = 0; k < KPU && s0 + k < nk; k++) {
+        const int age = ring ? ((P - 1 - s0 - k) & (REL_EXT - 1)) + 1 : P - s0 - k;   // P - the key's position
+        if (!ring || age + u < REL_EXT) m |= 15u << (4 * k);
+    }
+    const int a0 = ring ? ((P - 1 - s0) & (REL_EXT - 1)) + 1 : P - s0, d0 = a0 + u;
+    tv = d0 - (KPU - 1) >= REL_EXT ? aie::zeros<float, 32>() : bias_win(rt, rb, REL_EXT - 1 - d0);
+    // the ring wraps in this unit: the records after it are the oldest, their distances start at 1024 + u
+    if (ring && a0 < KPU) tv = aie::select(tv, bias_win(rt, rb, -1 - u - a0), aie::mask<32>::from_uint32(~0u << (4 * a0)));
+    return ~m;
+}
+
+// online softmax of a row (state st) over one unit of records (K in u, V in v, nrec of them), scores in log2 units, tv the
+// rel bias, the lanes of im masked; P V into the row's accumulators
+__attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, const bf16* u, const bf16* v, v32 tv, uint32_t im, int nrec) {
+    const v32 sc = aie::select(aie::add(rows_dot(qb, DH, u, 0, DH / 8, 64), tv), aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(im));
+    const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(st + ST_M));
+    if (!aie::gt(mx, aie::add(aie::load_v<32>(st + ST_M), 8.0f)).empty()) rescale(st, sh, mx);
     // p = 2^(s - m) in bf16 (native exp2); the sum and P V use the same rounded p
-    const aie::vector<bf16, 32> ph = aie::select(exp2_p(aie::sub(sc, aie::load_v<32>(b + B_M))), aie::zeros<bf16, 32>(),
+    const aie::vector<bf16, 32> ph = aie::select(exp2_p(aie::sub(sc, aie::load_v<32>(st + ST_M))), aie::zeros<bf16, 32>(),
                                                  aie::lt(sc, 0.5f * NEG) | aie::mask<32>::from_uint32(0x88888888u));
-    aie::store_v(b + B_L, aie::add(aie::load_v<32>(b + B_L), over_records<false>(aie::accum<accfloat, 32>(ph).to_vector<float>())));
-    bf16* pp = (bf16*)(b + B_P);
+    aie::store_v(st + ST_L, aie::add(aie::load_v<32>(st + ST_L), over_records<false>(aie::accum<accfloat, 32>(ph).to_vector<float>())));
+    bf16* pp = (bf16*)(sh + SH_P);
     aie::store_v(pp, ph);
-    if (dbg & 2) return;
     // P V: dims in lanes, p broadcast
-    const bf16* v = u + DH * KPU;
     for (int c = 0; c < 3; c++) {
-        float* ap = b + B_ACC + DH * c;
+        float* ap = st + DH * c;
         v64accfloat o0 = aie::accum<accfloat, 64>(aie::load_v<64>(ap)), o1 = aie::accum<accfloat, 64>(aie::load_v<64>(ap + 64));
-        for (int k = 0; k < KPU; k++) {
+        for (int k = 0; k < nrec; k++) {
             const aie::vector<bf16, 64> v0 = aie::load_v<64>(v + DH * k), v1 = aie::load_v<64>(v + DH * k + 64);
             const aie::vector<bf16, 64> h = aie::broadcast<bf16, 64>(pp[4 * k + c]);
             o0 = ::mac_elem_64(v0, h, o0);
@@ -526,101 +526,128 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
 #if GLUE_UP
     if (op == OP_RMS) {
         const int n = a1;
+        float* const gw = a + 2304;
         read((uint8*)a, 4 * n);
-        read((uint8*)b, 4 * n);
+        read((uint8*)gw, 4 * n);
         give();
         const v16 s = rsqrt_mean(dot_f32(a, a, n), 1.0f / 2304);
-        for (int i = 0; i < n; i += 16) aie::store_v(a + i, fmul(fmul(aie::load_v<16>(a + i), s), aie::load_v<16>(b + i)));
+        for (int i = 0; i < n; i += 16) aie::store_v(a + i, fmul(fmul(aie::load_v<16>(a + i), s), aie::load_v<16>(gw + i)));
         write(a, n);
     }
     else if (op == OP_ATTN) {
-        const int p = a1, glob = h[2], nk = h[4], ring = h[5], g = h[6], dbg = h[7];
-        const float tau = ((const volatile float*)h)[3];
-        read((uint8*)(a + A_QG), 768 * 4);
-        // the A block: K, V, R, MISC
-        read((uint8*)b, 2784 * 4);
-        for (int c = 0; c < 256; c += 16) aie::store_v(a + A_OUT + c, aie::load_v<16>(b + (c < DH ? 128 * g + c : 1056 + 128 * g + c - DH)));
-        for (int c = 0; c < 48; c += 16) aie::store_v(a + A_R + c, aie::load_v<16>(b + 2112 + 48 * g + c));
-        float* misc = a + A_MISC;
-        for (int i = 0; i < 3; i++) misc[i] = b[2496 + 3 * g + i];
-        for (int i = 0; i < 4; i++) { misc[4 + i] = glob ? b[2496 + 96 + 4 * g + i] : 0.0f; misc[8 + i] = glob ? b[2496 + 192 + 4 * g + i] : 0.0f; }
-        unit(U_ST);
-        read((uint8*)(a + A_ST), 1456 * 4);
-        // q: clip, log scale, 1 / sqrt(128), log2 e; r: clip, log scale, log2 e; as B tiles (bf16 hi + lo)
-        float* q = a + A_QG;
-        vmul(q, a + A_ST, 384);
-        const v16 vtau = fmul(aie::broadcast<float, 16>(glob ? tau : 1.0f), LOG2E);
-        for (int i = 0; i < 3; i++) l2_clip(q + DH * i, DH, QK_CLIP, fmul(vtau, 0.08838834764831845f));
-        for (int i = 0; i < 3; i++) split_bf16((bf16*)(a + A_BQ) + 2 * DH * i, (bf16*)(a + A_BQ) + 2 * DH * i + DH, q + DH * i, DH);
-        float* r = a + A_R;
-        vmul(r, a + A_ST + 384, 48);
-        for (int i = 0; i < 3; i++) l2_clip(r + NREL * i, NREL, REL_CLIP, vtau);
-        for (int i = 0; i < 3; i++) split_bf16((bf16*)(a + A_BR) + 64 * i, (bf16*)(a + A_BR) + 64 * i + 32, r + NREL * i, NREL);
-        // tab[d] = rel_bias[d] . r: the first 8 dims, then the second
-        float* tab = a + A_TAB;
-        for (int i = 0; i < RB_TILES; i++) {
-            unit(U_RB + i / TPU);
-            const v32 x = rows_dot((const bf16*)(a + A_BR), 32, (const bf16*)(cur + 128 * (i % TPU)), i >> 7, 1);
-            float* tp = tab + 32 * (i & 127);
-            aie::store_v(tp, i < 128 ? x : aie::add(x, aie::load_v<32>(tp)));
-        }
-        for (int c = 0; c < 4; c++) { tab[4 * REL_EXT + c] = 0.0f; tab[4 * REL_EXT + 4 + c] = NEG; }
-        // the conv: rows p - 3 .. p - 1 of the ring, then this token's raw k, v
-        unit(U_RING);
-        read((uint8*)(a + A_RING), 1024 * 4);
-        const float* x0 = a + A_RING + 256 * ((p - 3) & 3);
-        const float* x1 = a + A_RING + 256 * ((p - 2) & 3);
-        const float* x2 = a + A_RING + 256 * ((p - 1) & 3);
-        const float* x3 = a + A_OUT;
-        const float inv = glob ? 0.3333333333333333f : 0.4472135954999579f;
-        float* kvf = a + A_KV;
-        conv_head(kvf, x0, x1, x2, x3, a + A_ST + 432, misc + 4, inv);
-        conv_head(kvf + DH, x0 + DH, x1 + DH, x2 + DH, x3 + DH, a + A_ST + 432 + 512, misc + 8, inv);
-        l2_clip(kvf, DH, QK_CLIP, aie::broadcast<float, 16>(1.0f));
-        {
-            const v16 s = rsqrt_mean(dot_f32(kvf + DH, kvf + DH, DH), 1.0f / DH);
-            for (int c = DH; c < 2 * DH; c += 16) aie::store_v(kvf + c, fmul(aie::load_v<16>(kvf + c), s));
-        }
-        bf16* rec = (bf16*)(a + A_OUT + 256);
-        to_bf16(rec, kvf, 2 * DH);
-        // this token's record as a unit (record 0)
-        float* cu = b + B_CUR;
-        for (int c = 0; c < 1024; c += 16) aie::store_v(cu + c, aie::zeros<float, 16>());
-        for (int n = 0; n < 16; n++)
-            for (int j = 0; j < 4; j++) ((uint32_t*)cu)[32 * n + j] = ((const uint32_t*)rec)[4 * n + j];
-        for (int c = 0; c < DH; c += 16) aie::store_v((bf16*)cu + DH * KPU + c, aie::load_v<16>(rec + DH + c));
-        // softmax state: the sinks (value 0) first, then this token's key, then the cache
-        {
-            const v16 sk = fmul(aie::load_v<16>(misc), LOG2E);
-            alignas(aie::vector_decl_align) float m0[16];
-            aie::store_v(m0, sk);
-            for (int i = 0; i < 32; i++) b[B_M + i] = (i & 3) < 3 ? m0[i & 3] : 0.0f;
-        }
-        for (int c = 0; c < 32; c += 16) aie::store_v(b + B_L + c, aie::broadcast<float, 16>(1.0f));
-        for (int c = 0; c < 3 * DH; c += 16) aie::store_v(b + B_ACC + c, aie::zeros<float, 16>());
-        gather_tv(a, b, p, -1, 0, false);
-        attn_unit(a, b, (const bf16*)cu, 0);
-        for (int s0 = 0; s0 < nk; s0 += KPU) {
-            unit(U_REC + s0 / KPU);
-            if (!(dbg & 4)) gather_tv(a, b, p, s0, nk, ring);
-            if (!(dbg & 8)) attn_unit(a, b, (const bf16*)cur, dbg);
-        }
-        give();
-        float* acc = b + B_ACC;
-        float* ml = b + B_L;
-        // O = acc / l * sigmoid(gate)
-        float* gt = a + A_QG + 384;
-        for (int i = 0; i < 3; i++) {
-            const v16 rl = aie::broadcast<float, 16>(ml[i]);
-            float* ap = acc + DH * i;
-            // acc / (l (1 + e^-gate))
-            for (int c = 0; c < DH; c += 16) {
-                const v16 e = exp_f32(aie::max(aie::min(aie::neg(aie::load_v<16>(gt + DH * i + c)), 80.0f), -80.0f));
-                aie::store_v(ap + c, fmul(aie::load_v<16>(ap + c), inv_f32(fmul(aie::add(e, 1.0f), rl))));
+        const int P = a1, glob = h[2], nk = h[4], ring = h[5], g = h[6];
+        float* const sh = a + X_SH;
+        aie::store_v(sh + SH_TAU, aie::load_v<4>((const float*)h + 8));   // the rows' log scales: the header is given back below
+        float* const qt = a + X_RB;            // setup temporaries in the rel bias' place: q / gate rows, the A row, the static block
+        float* const at = qt + NR * 768;
+        float* const sw = at + 3072;
+        float* const raw = a + X_ST;           // raw [k | v] of the rows, then the k taps (+ 1024), scratch (+ 1536)
+        float* const tk = raw + 1024;
+        float* const tvt = a + X_INK;          // v taps
+        float* const rr = a + X_KE;            // the rows' R slices
+        read((uint8*)qt, NR * 768 * 4);
+        for (int u = 0; u < NR; u++) {
+            read((uint8*)at, 12288);
+            copyv(raw + 256 * u, at + 128 * g, DH);
+            copyv(raw + 256 * u + DH, at + 1056 + 128 * g, DH);
+            copyv(rr + 48 * u, at + 2112 + 48 * g, 48);
+            float* misc = sh + SH_MISC + 48 * u;
+            for (int j = 0; j < 40; j++) {   // [sinks 3 | 0] x 8, conv taps k 4, conv taps v 4; the taps only for the global layers
+                const int k = j & 3, sg = j < 32 ? 0 : (j >> 2) - 7;
+                misc[j] = (sg == 0 ? k < 3 : glob) ? at[2496 + (sg == 0 ? 3 * g : 96 * sg + 4 * g) + k] : 0.0f;
             }
         }
-        to_bf16((bf16*)(a + A_OUT + 384), acc, 384);
-        write(a + A_OUT, 576);
+        unit(U_ST);
+        read((uint8*)sw, 432 * 4);
+        read((uint8*)tk, 512 * 4);
+        read((uint8*)tvt, 512 * 4);
+        // q: clip, log scale, 1 / sqrt(128), log2 e; r: clip, log scale, log2 e (bf16 hi + lo); sigmoid(gate) as bf16
+        for (int u = 0; u < NR; u++) {
+            float* q = qt + 768 * u;
+            vmul(q, sw, 384);
+            const v16 vtau = fmul(aie::broadcast<float, 16>(glob ? sh[SH_TAU + u] : 1.0f), LOG2E);
+            clip_split(q, DH, QK_CLIP, fmul(vtau, 0.08838834764831845f), (bf16*)(a + X_QB + 384 * u), DH);
+            for (int c = 0; c < 384; c += 16) {
+                const v16 e = exp_f32(aie::max(aie::min(aie::neg(aie::load_v<16>(q + 384 + c)), 80.0f), -80.0f));
+                aie::store_v((bf16*)(a + X_GF + 192 * u) + c, aie::accum<accfloat, 16>(inv_f32(aie::add(e, 1.0f))).to_vector<bf16>());
+            }
+            float* r = rr + 48 * u;
+            vmul(r, sw + 384, 48);
+            clip_split(r, NREL, REL_CLIP, vtau, (bf16*)(a + X_RR + 96 * u), 32);
+        }
+        // the rel bias, its pad rows zero
+        {
+            const v16 z = aie::zeros<float, 16>();
+            aie::store_v(a + X_RB, z);
+            aie::store_v(a + X_RB + 16, z);
+            aie::store_v(a + X_RB + HSZ, z);
+            aie::store_v(a + X_RB + HSZ + 16, z);
+        }
+        unit(U_RB);
+        read((uint8*)(a + X_RB + 32), 16384);
+        read((uint8*)(a + X_RB + HSZ + 32), 16384);
+        // the conv: rows P + u - 3 .. P + u - 1 (the ring, or the rows of this pass), then row u's raw k, v
+        unit(U_RING);
+        read((uint8*)(a + X_RING), 1024 * 4);
+        const float inv = glob ? 0.3333333333333333f : 0.4472135954999579f;
+        float* const kvf = raw + 1536;
+        for (int u = 0; u < NR; u++) {
+            const float* x[3];
+            for (int i = 0; i < 3; i++) x[i] = u - 3 + i >= 0 ? raw + 256 * (u - 3 + i) : a + X_RING + 256 * ((P + u - 3 + i) & 3);
+            const float* x3 = raw + 256 * u;
+            const float* misc = sh + SH_MISC + 48 * u;
+            conv_head(kvf, x[0], x[1], x[2], x3, tk, misc + 32, inv);
+            conv_head(kvf + DH, x[0] + DH, x[1] + DH, x[2] + DH, x3 + DH, tvt, misc + 36, inv);
+            l2_clip(kvf, DH, QK_CLIP, aie::broadcast<float, 16>(1.0f));
+            {
+                const v16 s = rsqrt_mean(dot_f32(kvf + DH, kvf + DH, DH), 1.0f / DH);
+                for (int c = DH; c < 2 * DH; c += 16) aie::store_v(kvf + c, fmul(aie::load_v<16>(kvf + c), s));
+            }
+            to_bf16((bf16*)(a + X_KE) + DH * u, kvf, DH);
+            to_bf16((bf16*)(a + X_VE) + DH * u, kvf + DH, DH);
+        }
+        // the new ring; the rows' k records as a unit (K layout [16 chunks][8 slots][8]); the softmax states: the sinks (value 0) first
+        for (int j = 0; j < 4 * 256; j += 16)
+            aie::store_v(a + X_RING + ((j + 256 * (P & 3)) & 1023), aie::load_v<16>(raw + j));
+        for (int u = 0; u < NR; u++)
+            for (int n = 0; n < 16; n++)
+                aie::store_v(a + X_INK + 32 * n + 4 * u, aie::load_v<4>(a + X_KE + 64 * u + 4 * n));
+        for (int u = 0; u < NR; u++) {
+            float* st = a + X_ST + ST_ROW * u;
+            for (int c = 0; c < 3 * DH; c += 16) aie::store_v(st + c, aie::zeros<float, 16>());
+            for (int c = 0; c < 32; c += 16) {
+                aie::store_v(st + ST_M + c, fmul(aie::load_v<16>(sh + SH_MISC + 48 * u + c), LOG2E));
+                aie::store_v(st + ST_L + c, aie::broadcast<float, 16>(1.0f));
+            }
+        }
+        // the cache, once for the 4 rows
+        for (int s0 = 0; s0 < nk; s0 += KPU) {
+            unit(U_REC + s0 / KPU);
+            for (int u = 0; u < NR; u++) {
+                v32 tv;
+                const uint32_t im = bias_lanes(a, P, u, s0, nk, ring, tv);
+                attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_QB + 384 * u), (const bf16*)cur, (const bf16*)cur + DH * KPU, tv, im, KPU);
+            }
+        }
+        give();
+        // the rows of this pass
+        for (int u = 0; u < NR; u++)
+            attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_QB + 384 * u), (const bf16*)(a + X_INK), (const bf16*)(a + X_VE),
+                      bias_win((const bf16*)(a + X_RB), (const bf16*)(a + X_RR) + 192 * u, REL_EXT - 1 - u), ~((1u << (4 * (u + 1))) - 1), NR);
+        // O = acc / l * sigmoid(gate), bf16
+        for (int u = 0; u < NR; u++) {
+            float* st = a + X_ST + ST_ROW * u;
+            const bf16* gf = (const bf16*)(a + X_GF + 192 * u);
+            for (int i = 0; i < 3; i++) {
+                const v16 rl = inv_f32(aie::broadcast<float, 16>(st[ST_L + i]));
+                float* ap = st + DH * i;
+                for (int c = 0; c < DH; c += 16)
+                    aie::store_v(ap + c, fmul(fmul(aie::load_v<16>(ap + c), rl), aie::accum<accfloat, 16>(aie::load_v<16>(gf + DH * i + c)).to_vector<float>()));
+            }
+            to_bf16((bf16*)(a + X_RB) + 384 * u, st, 384);
+        }
+        write(a + X_RING, 1536);
+        write(a + X_RB, 768);
     }
 #else
     if (op == OP_MIX) {

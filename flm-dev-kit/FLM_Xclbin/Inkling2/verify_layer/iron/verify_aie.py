@@ -32,7 +32,8 @@ RING = 3             # units in flight per core
 Y_UNIT = 96          # floats: one row group (3 row blocks)
 X_MAX = 3072         # bf16: the widest input (o proj)
 STACK = 5120         # bytes: decode_core frame
-GLUE_A, GLUE_B = 9216, 3072   # floats: the scratch buffers of a glue_up core (OP_ATTN's layout in kernel/glue.hpp)
+GLUE_A, GLUE_B = 15044, 32   # floats: the scratch buffers of a glue_up core (OP_ATTN's arena X_END in kernel/glue.hpp; b unused)
+GLUE_STACK = 5120    # bytes: glue_up's stack (the arena takes the rest of the 64 KB)
 GLUE_DN_A, GLUE_DN_B = 12352, 32   # floats: of a glue_dn core (OP_MIX: 5 states of 2304, a 768 chunk, scalars)
 GU = 1152            # floats: the gate / up rows of an expert half
 H_PAD = 1280         # bf16: h, zero padded to the down matrix's columns
@@ -79,12 +80,12 @@ def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     return w, y, rl
 
 
-def glue_core(ct, partner, fn, obj, na, nb):
+def glue_core(ct, partner, fn, obj, na, nb, stack=STACK):
     w, y, rl = partner
     a = aie.buffer(ct.tile, np.ndarray[(na,), np.dtype[np.float32]], name=f"ga_{ct.row}_{ct.col}")
     b = aie.buffer(ct.tile, np.ndarray[(nb,), np.dtype[np.float32]], name=f"gb_{ct.row}_{ct.col}")
 
-    @aie.core(ct.tile, stack_size=STACK, **core_link_kwargs(obj))
+    @aie.core(ct.tile, stack_size=stack, **core_link_kwargs(obj))
     def core_body():
         for _ in range_(0xFFFFFFFF):
             fn(*w, *y, rl, a, b)
@@ -194,7 +195,7 @@ def design():
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:
-                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, GLUE_B)
+                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, GLUE_B, GLUE_STACK)
                     elif j != HUB_COL:
                         glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B)
             for j in range(COLS):
