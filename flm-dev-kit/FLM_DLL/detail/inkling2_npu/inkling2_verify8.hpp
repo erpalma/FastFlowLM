@@ -146,6 +146,11 @@ private:
     bool next_seg(int j, int stages, int& nj, int& ns) const;
     bool submit(prep_t& pr, int stages);
     prep_t pend;
+
+public:
+    double mb_by[8] = {};   // MB the cores' weight / state streams read, per stage (A, PROJ, ATTN, OPROJ, F, MOE router only), summed over the builds
+private:
+    size_t bacc = 0;
     // mixes on glue_dn columns 1..7 in parallel: S2MM jobs first, then the inputs; then the waits
     struct mtask {
         int col;

@@ -350,7 +350,7 @@ void inkling2_verify8::run_mix(const std::vector<mtask>& T) {
         int b = 0;
         for (const auto& m : k.mm) {
             if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {1, 96, 12, 96}, {0, 9216, 768, 1});
-            else s->npu_dma_memcpy_nd(1, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)m.at}, {1, 1, 1, (uint32_t)m.n}, {0, 0, 0, 1});
+            else { s->npu_dma_memcpy_nd(1, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)m.at}, {1, 1, 1, (uint32_t)m.n}, {0, 0, 0, 1}); this->bacc += m.n; }
         }
     }
     for (const auto& k : T)
@@ -447,6 +447,7 @@ void inkling2_verify8::add_proj(int j) {
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->XR + (size_t)P[c].x * XRS)}, {1, 1, 1, 36864}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 896}, {0, 0, 0, 1});
         absmm(col, r, base + 3, wa + (size_t)P[c].g0 * GB, 1, {1, 1, 1, (uint32_t)(P[c].ng * GB)}, {0, 0, 0, 1});
+        this->bacc += (size_t)P[c].ng * GB + 36864;
     }
     for (int c = 0; c < 16; c++)
         for (size_t i = 0; i < P[c].runs.size(); i++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
@@ -459,6 +460,7 @@ void inkling2_verify8::add_proj(int j) {
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->XR + (size_t)d.x * XRS)}, {1, 1, 1, (uint32_t)XRS}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 1920}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 4, MM2S, IT[col], npu_bd_id(base + 3), chn(r), {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)d.u * UNIT)}, {1, 1, 1, (uint32_t)(9 * UNIT)}, {0, 0, 0, 1});
+        this->bacc += (size_t)9 * UNIT + XRS;
     }
     for (const auto& d : Dn)
         for (int i = 0; i < 2; i++) s->npu_dma_wait(IT[d.c % 8], S2MM, chn(d.c / 8));
@@ -485,6 +487,7 @@ void inkling2_verify8::add_attn(int j) {
             s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(0), it_channel_0, {0, 0, 0, (uint32_t)ahv(j, t, g)}, {1, 1, 1, 128}, {0, 0, 0, 1});
             s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(1), it_channel_0, {0, 0, 0, (uint32_t)(Q0 + g * 1536)}, {1, 1, 2, 1536}, {0, 0, QD * 4, 1});
             s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)PYt}, {1, 1, 1, (uint32_t)A_LEN}, {0, 0, 0, 1});
+            this->bacc += REC0 + (size_t)(nk + KPU - 1) / KPU * UNIT + 2 * QD * 4 + A_LEN;
             s->npu_dma_memcpy_nd(1, arg, MM2S, IT[g], npu_bd_id(3), it_channel_0, {0, 0, 0, (uint32_t)rsg}, {1, 1, 1, (uint32_t)(REC0 + (size_t)(nk + KPU - 1) / KPU * UNIT)}, {0, 0, 0, 1});
         }
         for (int g = 0; g < NKV; g++)
@@ -503,6 +506,7 @@ void inkling2_verify8::add_oproj(int j) {
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base), chn(r), {0, 0, 0, (uint32_t)hdr8(6, 3)}, {1, 1, 1, 128}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->OXR + (size_t)hu * OXS)}, {1, 1, 1, (uint32_t)OXS}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 3712}, {0, 0, 0, 1});
+        this->bacc += (size_t)3 * 333 * 64 * 4 + OXS;
         absmm(col, r, base + 3, wa + Ls.o + (size_t)(3 * jj * ONC + 6 * hu) * 3 * UNIT, 4, {1, 3, 333, 64}, {0, (uint32_t)(ONC * 3 * UNIT / 4), 64, 1});
     }
     for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
@@ -555,6 +559,7 @@ void inkling2_verify8::add_moe(int j) {
         const int col = c % 8, r = c / 8;
         s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((this->RYV + (size_t)c * YU * 4) / 4)}, {1, 1, 1, (uint32_t)YU}, {0, 0, 0, 1});
         s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)this->R8H}, {1, 1, 1, (uint32_t)RH}, {0, 0, 0, 1});
+        this->bacc += (size_t)9 * UNIT + RH;
         s->npu_dma_memcpy_nd(1, 4, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)(U_ROUT + 9 * c) * UNIT)}, {1, 1, 1, (uint32_t)(9 * UNIT)}, {0, 0, 0, 1});
     }
     for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
@@ -682,12 +687,14 @@ inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
         if (stages & ST_F) want.push_back({this->XFV, (size_t)NB * XFS});
     }
     if (stages & ST_Z) want.push_back({this->XZV, (size_t)NB * D * 2});
-    if (stages & ST_A) add_A(j);
-    if (stages & ST_PROJ) add_proj(j);
-    if (stages & ST_ATTN) add_attn(j);
-    if (stages & ST_OPROJ) add_oproj(j);
-    if (stages & ST_F) add_F(j);
-    if (stages & ST_MOE) add_moe(j);
+    auto acct = [&](int k) { this->mb_by[k] += (double)this->bacc / 1e6; this->bacc = 0; };
+    this->bacc = 0;
+    if (stages & ST_A) { add_A(j); acct(0); }
+    if (stages & ST_PROJ) { add_proj(j); acct(1); }
+    if (stages & ST_ATTN) { add_attn(j); acct(2); }
+    if (stages & ST_OPROJ) { add_oproj(j); acct(3); }
+    if (stages & ST_F) { add_F(j); acct(4); }
+    if (stages & ST_MOE) { add_moe(j); acct(5); }
     if (stages & ST_Z) add_Z();
     this->seq->cmds2seq();
     const auto t1 = std::chrono::steady_clock::now();

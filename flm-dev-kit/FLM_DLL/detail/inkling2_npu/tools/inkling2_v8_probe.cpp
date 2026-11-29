@@ -177,6 +177,18 @@ int main(int argc, char** argv) {
                 printf(" nu %d", (int)(std::unique(u.begin(), u.end()) - u.begin()));
             }
         }
+        {
+            // output hash of the visit (bit-exact change detection): a, f, k/v, oproj of the 8 rows
+            uint64_t h = 1469598103934665603ull;
+            auto fnv = [&](const void* p, size_t n) { for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t*)p)[i]) * 1099511628211ull; };
+            for (int t = 0; t < 8; t++) {
+                if (j > 0) fnv(io + V.a_cur(j, t), D * 4);
+                fnv(io + V.f_cur(j, t), D * 4);
+                fnv(io + V.PYV + (size_t)t * V.PYS, 2048 * 4);
+                fnv(io + V.OYV + (size_t)t * V.OYS, 2 * D * 4);
+            }
+            printf(" h=%016llx", (unsigned long long)h);
+        }
         printf(" | %.1f ms (moe %.2f)\n", ms, V.t_by[32] - moe0);
         if (getenv("V8_R3")) grab(j, g1[j]);
         fflush(stdout);
@@ -209,6 +221,11 @@ int main(int argc, char** argv) {
             L.start((const uint16_t*)(V.io_data() + V.XZV), 8, D);
             L.finish(nl.data(), VOCAB);
             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < nl.size() * 4; i++) h = (h ^ ((const uint8_t*)nl.data())[i]) * 1099511628211ull;
+            printf("logits hash %016llx\n", (unsigned long long)h);
         }
         int am_ok = 0;
         double kmax = 0, kmean = 0;
@@ -262,6 +279,7 @@ int main(int argc, char** argv) {
     for (int b = 0; b < 128; b++)
         if (V.n_by[b]) printf("  steps %3d: %3d runs, %.3f ms/run\n", b, V.n_by[b], V.t_by[b] / V.n_by[b]);
     printf("  host split (ms, %d runs): seq build %.1f, create_run %.1f, run %.1f, io sync %.1f\n", V.n_run, V.t_seq, V.t_create, V.t_run, V.t_sync);
+    { const char* nm[6] = {"A", "PROJ", "ATTN", "OPROJ", "F", "MOE(router)"}; for (int b = 0; b < 6; b++) printf("  MB/visit %-12s %.2f\n", nm[b], V.mb_by[b] / std::max(1, (a1 - a0 + 1))); }
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
