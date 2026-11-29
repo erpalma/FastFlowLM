@@ -199,6 +199,46 @@ static int spec(int argc, char** argv) {
     m.set_max_length(P + n_new + 64);
     dflash2::drafter dr;
     dr.load(pkg);
+    // DFLASH2_VOCAB_HEAD=<id list>: the drafter's own pruned lm_head (rows of the target's Q8_0 lm_head)
+    if (const char* vf = std::getenv("DFLASH2_VOCAB_HEAD"); vf && vf[0]) {
+        std::vector<int> ids;
+        std::ifstream f(vf);
+        for (int id; f >> id;) if (id >= 0 && id < VOCAB) ids.push_back(id);
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        const auto& q = m.w().lm_head;
+        // q4nx Q8_0 block (32 rows x 256 columns): bf16 scales [group 8][row 32], then int8 q [column 256][row 32]
+        auto row = [&q](int id, float* dst) {
+            const int r = id % 32;
+            for (int cb = 0; cb < q.col_blocks(); cb++) {
+                const uint8_t* b = q.block(id / 32, cb);
+                const uint16_t* sc = (const uint16_t*)b;
+                const int8_t* qs = (const int8_t*)(b + 512);
+                for (int c = 0; c < 256; c++) {
+                    uint32_t u = (uint32_t)sc[(c / 32) * 32 + r] << 16;
+                    float s;
+                    std::memcpy(&s, &u, 4);
+                    dst[256 * cb + c] = s * (float)qs[c * 32 + r];
+                }
+            }
+        };
+        {   // the row decode vs the host lm_head on one random row
+            std::vector<float> x(D), ref(VOCAB), w(D);
+            for (int i = 0; i < D; i++) x[i] = (float)std::sin(0.37 * i + 1.0);
+            lm_head_raw(m.w(), x.data(), 1, ref.data());
+            double e = 0;
+            for (int id : {0, 1, 31, 32, 1000, 150000, 199999}) {
+                row(id, w.data());
+                double d = 0;
+                for (int i = 0; i < D; i++) d += (double)w[i] * x[i];
+                e = std::max(e, std::fabs(d - ref[id]) / (std::fabs(ref[id]) + 1e-3));
+            }
+            std::printf("pruned head: row decode vs lm_head max rel diff %.2e\n", e);
+        }
+        t = clk::now();
+        dr.set_vocab(ids, row);
+        std::printf("pruned drafter head: %zu of %d rows (%s), %.2f s\n", ids.size(), VOCAB, vf, since(t));
+    }
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
     if (npu && std::getenv("DFLASH2_BENCH")) {   // per-run latency of single matrices, back to back (min / median of 100)
@@ -230,6 +270,7 @@ static int spec(int argc, char** argv) {
             std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run)\n", nm[ci], ts[0], ts[50], st.bytes / st.runs / 1e6);
         }
     }
+    if (npu) npu->reset_stats();   // the one-cycle table counts the speculation's runs only
     tap_sink taps;
     taps.resize(2048);
     m.set_tap_sink(&taps);
@@ -271,9 +312,21 @@ static int spec(int argc, char** argv) {
         else lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), x, m.w().lm_head);
         std::printf("target lm_head on the NPU, 8 rows per pass (%s%s), set up %.2f s\n", sw && sw[0] ? "warm-switch guest, " : "", x, since(t));
     }
+    // DFLASH2_VOCAB=<id list>: the drafter sees only these vocabulary rows (pruned-head experiment; verify keeps all)
+    std::vector<char> vkeep;
+    if (const char* vf = std::getenv("DFLASH2_VOCAB"); vf && vf[0]) {
+        vkeep.assign(VOCAB, 0);
+        std::ifstream f(vf);
+        int id, n = 0;
+        while (f >> id) if (id >= 0 && id < VOCAB) vkeep[id] = 1, n++;
+        std::printf("drafter vocabulary: %d of %d rows (%s)\n", n, VOCAB, vf);
+    }
     auto lmf = [&](const float* hn, int T, float* out) {
         if (lmh) lmh->run(hn, T, out, VOCAB);
         else lm_head_raw(m.w(), hn, T, out);
+        if (!vkeep.empty())
+            for (int r = 0; r < T; r++)
+                for (int i = 0; i < VOCAB; i++) if (!vkeep[i]) out[(size_t)r * VOCAB + i] = -1e30f;
         if (lmh && std::getenv("LMHCHK")) {
             std::vector<float> ref((size_t)T * VOCAB);
             lm_head_raw(m.w(), hn, T, ref.data());
@@ -346,14 +399,14 @@ static int spec(int argc, char** argv) {
     std::printf("  per cycle: extend %.1f ms, draft %.0f ms, verify(8, host sequential) %.0f ms\n", 1e3 * t_ext / lens.size(),
                 1e3 * t_draft / lens.size(), 1e3 * t_ver / lens.size());
     if (npu) std::printf("  npu matmul: %lld runs, %.1f ms/cycle (prep %.1f, seq %.1f, dev %.1f), attention %.1f ms/cycle\n", npu->runs(), npu->seconds() * 1e3 / lens.size(), npu->seconds_prep() * 1e3 / lens.size(), npu->seconds_seq() * 1e3 / lens.size(), npu->seconds_dev() * 1e3 / lens.size(), npu->seconds_attn() * 1e3 / lens.size());
-    if (lmh) std::printf("  npu lm_head8: %lld runs, %.2f ms/run (dev %.2f), %.1f GB/s\n", lmh->runs(), 1e3 * lmh->seconds() / lmh->runs(), 1e3 * lmh->seconds_dev() / lmh->runs(), lmh->weight_bytes() / 1e9 / lmh->seconds_dev());
+    if (lmh && lmh->runs()) std::printf("  npu lm_head8: %lld runs, %.2f ms/run (dev %.2f), %.1f GB/s\n", lmh->runs(), 1e3 * lmh->seconds() / lmh->runs(), 1e3 * lmh->seconds_dev() / lmh->runs(), lmh->weight_bytes() / 1e9 / lmh->seconds_dev());
     if (npu) {
         // one-cycle drafter table: the NPU engines per matrix class (draft runs), then the host parts
         const double nc = (double)lens.size();
         struct row { const char* name; double ms, mb, runs; };
         std::vector<row> rows;
         const int NLAY = 5;
-        const char* cls[6] = {"qkv (Q8..bfp16 6144x2304)", "o proj (2304x4096)", "gate+up (13824x2304)", "down (2304x6912)", "attn conv kernel proj (576x2304)", "mlp conv kernel proj (576x2304)"};
+        const char* cls[6] = {"qkv (6144x2304)", "o proj (2304x4096)", "gate+up (13824x2304)", "down (2304x6912)", "attn conv kernel proj (576x2304)", "mlp conv kernel proj (576x2304)"};
         double dev_mm = 0;
         for (int c = 0; c < 6; c++) {
             row r{cls[c], 0, 0, 0};
@@ -364,14 +417,20 @@ static int spec(int argc, char** argv) {
         }
         { const auto a = npu->stats(6 * NLAY), b = npu->stats(6 * NLAY + 1); rows.push_back({"extend: fc + kv (context)", (a.dev + b.dev) * 1e3 / nc, (a.bytes + b.bytes) / 1e6 / nc, (double)(a.runs + b.runs) / nc}); }
         rows.push_back({"attention (K, V^T ring)", npu->seconds_attn() * 1e3 / nc, npu->attn_runs() * npu->attn_run_bytes() / 1e6 / nc, (double)npu->attn_runs() / nc});
-        if (lmh) rows.push_back({"target lm_head, 8 rows (Q8_0)", 1e3 * lmh->seconds_dev() / nc, lmh->weight_bytes() / 1e6 / nc, (double)lmh->runs() / nc});
+        if (lmh && lmh->runs()) rows.push_back({"target lm_head, 8 rows (Q8_0)", 1e3 * lmh->seconds_dev() / nc, lmh->weight_bytes() / 1e6 / nc, (double)lmh->runs() / nc});
+        if (npu->matrices() > 6 * NLAY + 2) {   // the drafter's pruned head (the last matrix)
+            const auto v = npu->stats(6 * NLAY + 2);
+            static char nm[64];
+            std::snprintf(nm, sizeof nm, "pruned lm_head (%dx2304 bfp16)", v.N);
+            rows.push_back({nm, v.dev * 1e3 / nc, v.bytes / 1e6 / nc, (double)v.runs / nc});
+        }
         double tot_dev = 0;
         for (auto& r : rows) tot_dev += r.ms;
         const double host_prep = (npu->seconds_prep() + npu->seconds_seq()) * 1e3 / nc;
         const double lm_host = lmh ? 0 : ph_sum.lm * 1e3 / nc;
         const double total = (t_draft + t_ext) * 1e3 / nc;
-        std::printf("\none cycle (draft + extend, mean of %zu), NPU engines:\n  %-36s %8s %6s %9s %5s\n", lens.size(), "engine", "ms", "%", "GB/s", "runs");
-        for (auto& r : rows) std::printf("  %-36s %8.2f %5.1f%% %9.1f %5.1f\n", r.name, r.ms, 100 * r.ms / total, r.mb / r.ms, r.runs);
+        std::printf("\none cycle (draft + extend, mean of %zu), NPU engines:\n  %-36s %8s %6s %8s %9s %5s\n", lens.size(), "engine", "ms", "%", "MB", "GB/s", "runs");
+        for (auto& r : rows) std::printf("  %-36s %8.2f %5.1f%% %8.1f %9.1f %5.1f\n", r.name, r.ms, 100 * r.ms / total, r.mb, r.mb / r.ms, r.runs);
         const double host_other = total - tot_dev;
         std::printf("  NPU engines total %.2f ms; host side %.2f ms (run prep/sequence %.2f, attention merge + norm/rope %.2f, selector %.2f, elementwise + convs %.2f, other %.2f); cycle %.2f ms\n",
                     tot_dev, host_other, host_prep, std::max(0.0, ph_sum.attn * 1e3 / nc - npu->seconds_attn() * 1e3 / nc), ph_sum.sel * 1e3 / nc, ph_sum.elem * 1e3 / nc,

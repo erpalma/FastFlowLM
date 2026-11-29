@@ -3,7 +3,7 @@
 
 /// \file dflash2_draft.hpp
 /// \brief the DFlash2 block-diffusion drafter of Inkling-2-Mini (incoai/Inkling-2-Mini-DFlash2), on the host
-/// \note Reads dflash_weight.q4nx (bfp16 matrices, bf16 norms / convolutions / selector) in place. One sequence.
+/// \note Reads dflash_weight.q4nx (bfp16 or Q4_K matrices, bf16 norms / convolutions / selector) in place. One sequence.
 ///       Per cycle: draft() = 8 rows (the anchor token + 7 mask tokens, embedded through the target's embed_norm),
 ///       5 sliding-window (2048) layers with two-tap grouped dynamic convolutions around attention and MLP, attending
 ///       to the context's K/V (computed from the target's taps by extend()) and to the block (non-causal),
@@ -20,10 +20,12 @@ namespace dflash2 {
 constexpr int D = 2304, NTAP = 4, BLOCK = 8, NDRAFT = BLOCK - 1;
 constexpr int VOCAB = 200058;   // real vocabulary (the selector's codebooks have 201024 rows)
 
-/// \brief a block of rows of a package matrix (uint8 [N][K/8][9], bfp16ebs8)
+/// \brief a block of rows of a package matrix: uint8 [N][K/8][9] (bfp16ebs8) or, q4k, the FLM q4_k blocks
+///        [N/32][K/256][4736] (N a multiple of 32)
 struct mm_part {
     const uint8_t* data;
     int N;
+    bool q4k = false;
 };
 
 /// \brief the matrix products of the drafter on another device: Y[t][0 .. N) = W X[t] for the rows of the parts one
@@ -67,6 +69,10 @@ public:
     ///        the backend outlives the drafter's use of it); nullptr: the host. extend() takes longer chunks than 16 rows
     ///        on the host
     void set_backend(matmul_backend* mm);
+    /// \brief the drafter-only pruned lm_head: draft() scores only the vocabulary ids `ids` (sorted, unique, a multiple of
+    ///        32 of them), row(id, dst[D]) giving their rows of the target's lm_head (kept as bfp16ebs8; on the backend
+    ///        when there is one); draft() does not call its lm callback then. Before set_backend(). Empty: the full head
+    void set_vocab(const std::vector<int>& ids, const std::function<void(int id, float* dst)>& row);
     /// \brief the context is empty again
     void reset();
     /// \brief positions whose K/V are known: [0, context_length())
@@ -82,7 +88,7 @@ public:
 
     /// \brief seconds of the last draft() call by phase: dyn (the convolutions' kernel projections), attn (q/k norms,
     ///        rope, attention over the context), mm (matrix products), elem (everything else in the layers), lm (the
-    ///        target's lm_head callback), sel (the selector without it)
+    ///        target's lm_head callback or the pruned head), sel (the selector without it)
     struct phases { double dyn = 0, attn = 0, mm = 0, elem = 0, lm = 0, sel = 0; };
     const phases& last_phases() const;
     /// \brief DIAG: the last draft's final-normed rows [8][D], and the selector projection [8][256]

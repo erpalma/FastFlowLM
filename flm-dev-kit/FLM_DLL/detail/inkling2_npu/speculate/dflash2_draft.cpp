@@ -50,11 +50,26 @@ inline void rms(float* y, const float* x, const float* g, int n) {
     for (int i = 0; i < n; i++) y[i] = x[i] * inv * g[i];
 }
 
-/// \brief a bfp16 matrix: uint8 [N][K/8][9], value q 2^(e - 133), e < 6: zero
+/// \brief a package matrix: bfp16 uint8 [N][K/8][9], value q 2^(e - 133), e < 6: zero; or q4k: the FLM q4_k blocks
+///        [N/32][K/256][4736] (s8 [8 g][32 row], m8 likewise, q [256 col][16 B] with row 2i in the low nibble of byte i,
+///        bf16 S [32], bf16 M [32] stored negated): value S s8 q + M m8
 struct bmat {
     int N = 0, K = 0;
     const u8* data = nullptr;
+    bool q4k = false;
     void dequant_row(int n, float* dst) const {
+        if (q4k) {
+            const int r = n % 32;
+            for (int cb = 0; cb < K / 256; cb++) {
+                const u8* blk = data + ((size_t)(n / 32) * (K / 256) + cb) * 4736;
+                const float S = bf2f(reinterpret_cast<const u16*>(blk + 4608)[r]), M = bf2f(reinterpret_cast<const u16*>(blk + 4672)[r]);
+                for (int g = 0; g < 8; g++) {
+                    const float sc = S * blk[g * 32 + r], mn = M * blk[256 + g * 32 + r];
+                    for (int c = 32 * g; c < 32 * g + 32; c++) dst[256 * cb + c] = sc * (float)((blk[512 + c * 16 + r / 2] >> (4 * (r & 1))) & 15) + mn;
+                }
+            }
+            return;
+        }
         const u8* p = data + (size_t)n * (K / 8) * 9;
         for (int b = 0; b < K / 8; b++, p += 9) {
             const int e = p[0];
@@ -103,6 +118,9 @@ struct drafter::impl {
     std::vector<ids> bid;
     std::vector<std::vector<uint8_t>> kpb;   // bfp16ebs8 copies of the kernel projections [2 per layer][576][D/8][9]
     int fc_id = -1, kv_id = -1;
+    std::vector<int> vids;                  // the pruned head's vocabulary ids (empty: the lm callback)
+    std::vector<uint8_t> vblk;              // their lm_head rows, bfp16ebs8 [n][D/8][9]
+    int v_id = -1;
     std::vector<float> hn;      // [8][D]
     std::vector<float> rope_cos, rope_sin;   // [HD/2] inverse frequencies
 
@@ -117,9 +135,10 @@ struct drafter::impl {
     static bmat bm(const q4nx_file& f, const std::string& name, int N, int K) {
         const auto& t = f.find(name);
         if (t.dtype != "U8" && t.dtype != "I8")
-            throw std::runtime_error("dflash2: " + name + " is " + t.dtype + ", expected a bfp16 matrix");
-        if (t.bytes != (size_t)N * K / 8 * 9) throw std::runtime_error("dflash2: " + name + " has the wrong size");
-        return {N, K, t.data};
+            throw std::runtime_error("dflash2: " + name + " is " + t.dtype + ", expected a bfp16 or Q4_K matrix");
+        if (t.bytes == (size_t)N * K / 8 * 9) return {N, K, t.data, false};
+        if (N % 32 == 0 && K % 256 == 0 && t.bytes == (size_t)(N / 32) * (K / 256) * 4736) return {N, K, t.data, true};
+        throw std::runtime_error("dflash2: " + name + " has the wrong size");
     }
 
     void rope(float* x, int heads, int pos) const {   // rotate-half, theta 10000, [heads][HD]
@@ -211,6 +230,23 @@ static std::vector<uint8_t> to_blocks(const float* w, size_t n) {
     return o;
 }
 
+void drafter::set_vocab(const std::vector<int>& ids, const std::function<void(int, float*)>& row) {
+    impl& s = *p_;
+    if (ids.size() % 32) throw std::runtime_error("dflash2: the pruned vocabulary needs a multiple of 32 ids");
+    s.vids = ids;
+    s.vblk.assign(ids.size() * (D / 8) * 9, 0);
+#pragma omp parallel
+    {
+        std::vector<float> r(D);
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < ids.size(); i++) {
+            row(ids[i], r.data());
+            const auto b = to_blocks(r.data(), D);
+            std::memcpy(&s.vblk[i * (D / 8) * 9], b.data(), b.size());
+        }
+    }
+}
+
 void drafter::set_backend(matmul_backend* mm) {
     impl& s = *p_;
     s.be = mm;
@@ -221,21 +257,22 @@ void drafter::set_backend(matmul_backend* mm) {
     for (int l = 0; l < NL; l++) {
         const layer& y = s.L[l];
         impl::ids i;
-        i.qkv = mm->add({{y.q.data, QD}, {y.k.data, KVD}, {y.v.data, KVD}}, D);
-        i.o = mm->add({{y.o.data, D}}, QD);
-        i.gu = mm->add({{y.gate.data, FF}, {y.up.data, FF}}, D);
-        i.down = mm->add({{y.down.data, D}}, FF);
+        i.qkv = mm->add({{y.q.data, QD, y.q.q4k}, {y.k.data, KVD, y.k.q4k}, {y.v.data, KVD, y.v.q4k}}, D);
+        i.o = mm->add({{y.o.data, D, y.o.q4k}}, QD);
+        i.gu = mm->add({{y.gate.data, FF, y.gate.q4k}, {y.up.data, FF, y.up.q4k}}, D);
+        i.down = mm->add({{y.down.data, D, y.down.q4k}}, FF);
         s.kpb.push_back(to_blocks(y.a_kp.data(), (size_t)576 * D));
         s.kpb.push_back(to_blocks(y.m_kp.data(), (size_t)576 * D));
         i.adyn = mm->add({{s.kpb[2 * l].data(), 576}}, D);
         i.mdyn = mm->add({{s.kpb[2 * l + 1].data(), 576}}, D);
         s.bid.push_back(i);
-        kv.push_back({y.k.data, KVD});
-        kv.push_back({y.v.data, KVD});
+        kv.push_back({y.k.data, KVD, y.k.q4k});
+        kv.push_back({y.v.data, KVD, y.v.q4k});
     }
     mm->attn_init(NL);
-    s.fc_id = mm->add({{s.fc.data, D}}, NTAP * D);
+    s.fc_id = mm->add({{s.fc.data, D, s.fc.q4k}}, NTAP * D);
     s.kv_id = mm->add(kv, D);
+    s.v_id = s.vids.empty() ? -1 : mm->add({{s.vblk.data(), (int)s.vids.size()}}, D);
     mm->commit();
 }
 
@@ -454,23 +491,26 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     std::vector<float> proj((size_t)T * RANK);
     for (int t = 0; t < T; t++)
         for (int r = 0; r < RANK; r++) proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
-    std::vector<float> logits((size_t)NDRAFT * VOCAB);
+    const int NV = s.vids.empty() ? VOCAB : (int)s.vids.size();
+    std::vector<float> logits((size_t)NDRAFT * NV);
     const auto t_lm = now();
-    lm(&s.hn[D], NDRAFT, logits.data());
+    if (s.vids.empty()) lm(&s.hn[D], NDRAFT, logits.data());
+    else if (s.be && s.v_id >= 0) s.be->run(s.v_id, &s.hn[D], NDRAFT, logits.data(), NV);
+    else mm(bmat{NV, D, s.vblk.data(), false}, &s.hn[D], NDRAFT, logits.data(), NV);
     add(s.ph.lm, t_lm);
     // top 16 of every row (rows in parallel; the minimum is tracked, so a scan step is one compare)
     int cid[NDRAFT][TOPK];
     float cval[NDRAFT][TOPK];
 #pragma omp parallel for schedule(static, 1)
     for (int j = 1; j < T; j++) {
-        const float* lg = &logits[(size_t)(j - 1) * VOCAB];
+        const float* lg = &logits[(size_t)(j - 1) * NV];
         int* ids = cid[j - 1];
         float* vals = cval[j - 1];
         for (int i = 0; i < TOPK; i++) { ids[i] = i; vals[i] = lg[i]; }
         int mn = 0;
         for (int i = 1; i < TOPK; i++) if (vals[i] < vals[mn]) mn = i;
         float mnv = vals[mn];
-        for (int v = TOPK; v < VOCAB; v++) {
+        for (int v = TOPK; v < NV; v++) {
             if (lg[v] > mnv) {
                 vals[mn] = lg[v]; ids[mn] = v;
                 mn = 0;
@@ -478,6 +518,8 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
                 mnv = vals[mn];
             }
         }
+        if (!s.vids.empty())
+            for (int i = 0; i < TOPK; i++) ids[i] = s.vids[ids[i]];
     }
     int prev = anchor;
     for (int j = 1; j < T; j++) {

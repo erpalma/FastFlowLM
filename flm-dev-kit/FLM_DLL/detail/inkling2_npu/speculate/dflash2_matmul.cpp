@@ -9,12 +9,19 @@
 /// reads x from the stream; the host rewrites it every run, one copy per channel) and then the slice's units, [pair][column
 /// block]; one BD per channel feeds all of it. The io BO takes the y units: per slice, per pair, two 96-float units whose
 /// first 64 floats are [row 8][token 8].
-#include <map>
-#include <array>
+///
+/// Q4_K matrices (the package's FLM q4_k blocks) run as OP_PROJ8: K is cut into nsl slices (nsl divides 16, a slice
+/// at most 3072 columns), 16 / nsl channels per slice, each channel one task: the groups (3 row blocks of 32 rows)
+/// g0 .. g0 + ng - 1 of its slice, the blocks [group][column block][3] in the kernel's order (q4k_to_npu). The task's
+/// header + x come from the io BO (written once per slice and group count, after the y area), the blocks from the
+/// weights BO: two BDs per channel. y: per group 8 units, one per token (row i of the group at y[i]).
 #include "dflash2_matmul.hpp"
+#include "../inkling2_host.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <map>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +33,7 @@
 
 namespace dflash2 {
 namespace {
-constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
+constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_PROJ8 = 8, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
@@ -71,6 +78,15 @@ struct matrix {
     size_t off = 0;           // in the weights BO (bytes)
     size_t ch_bytes = 0;      // per channel
     size_t y_units = 0;       // per channel (y units of YU floats)
+    // Q4_K (OP_PROJ8)
+    bool q4k = false;
+    int G = 0;                                  // groups of 3 row blocks
+    std::vector<int> k0, kc;                    // per slice: first column, columns
+    std::vector<int> cs, g0, ng;                // per channel: slice, first group, groups
+    std::vector<size_t> woff, wlen;             // per channel: weights (bytes from off)
+    std::vector<size_t> xoff;                   // per channel: header + x in the io BO (bytes)
+    std::vector<std::array<int, 3>> xv;         // header variants: slice, groups, io offset
+    std::vector<int> hdru;                      // per slice: header units
     long long runs = 0;
     double dev = 0, prep = 0, bytes = 0;
 };
@@ -81,11 +97,12 @@ struct npu_matmul::impl {
     npu_xclbin_manager* mgr_unused = nullptr;
     npu_app_manager* am = nullptr;
     npu_app app;
-    std::map<std::array<size_t, 6>, npu_app> shape_app;   // one executable per matrix shape (weights bound at a byte offset)
+    std::map<std::vector<size_t>, npu_app> shape_app;     // one executable per matrix shape (weights bound at a byte offset)
+    size_t x_base = 0;                                    // io BO: the Q4_K tasks' header + x from here
     std::map<std::array<int, 4>, npu_app> attn_app;       // per visible-block range
     std::vector<matrix> m;
     buffer<uint8_t> io, wt;
-    size_t wt_bytes = 0, io_bytes = 0;
+    size_t wt_bytes = 0, io_bytes = 0, x_bytes = 0;
     bool committed = false;
     double t_pre = 0, t_seq = 0, t_dev = 0;
     double secs = 0, wbytes = 0;
@@ -118,11 +135,17 @@ npu_matmul::matrix_stats npu_matmul::stats(int id) const {
     const matrix& m = p_->m.at(id);
     return {m.runs, m.dev, m.prep, m.bytes, m.N, m.K};
 }
-int npu_matmul::matrices() const { return (int)p_->m.size(); }
 long long npu_matmul::attn_runs() const { return p_->n_attn; }
 double npu_matmul::attn_run_bytes() const { return (double)NCH * A_CU * UNIT; }
 double npu_matmul::seconds_attn() const { return p_->t_attn; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
+int npu_matmul::matrices() const { return (int)p_->m.size(); }
+void npu_matmul::reset_stats() {
+    impl& s = *p_;
+    s.t_pre = s.t_seq = s.t_dev = s.secs = s.wbytes = s.t_attn = 0;
+    s.nruns = s.n_attn = 0;
+    for (auto& mx : s.m) { mx.runs = 0; mx.dev = mx.prep = mx.bytes = 0; }
+}
 
 int npu_matmul::add(const std::vector<part>& parts, int K) {
     impl& s = *p_;
@@ -132,6 +155,54 @@ int npu_matmul::add(const std::vector<part>& parts, int K) {
     mx.parts = parts;
     mx.K = K;
     for (auto& p : parts) mx.N += p.N;
+    if (!parts.empty() && parts[0].q4k) {
+        for (auto& p : parts)
+            if (!p.q4k || p.N % 32) throw std::runtime_error("dflash2 npu: Q4_K parts must all be Q4_K, 32-row blocks");
+        mx.q4k = true;
+        const int ncbt = K / 256;
+        mx.nsl = 1;
+        while ((ncbt + mx.nsl - 1) / mx.nsl > KMAX / 256) mx.nsl *= 2;
+        for (int sl = 0, c0 = 0; sl < mx.nsl; sl++) {
+            const int n = ncbt / mx.nsl + (sl < ncbt % mx.nsl);
+            mx.k0.push_back(256 * c0);
+            mx.kc.push_back(256 * n);
+            mx.hdru.push_back((X_OFF + 256 * n * 16 + UNIT - 1) / UNIT);
+            c0 += n;
+        }
+        mx.G = (mx.N / 32 + 2) / 3;
+        const int cps = NCH / mx.nsl;
+        size_t w = 0, ymax = 0;
+        for (int c = 0; c < NCH; c++) {
+            const int sl = c / cps, i = c % cps;
+            const int a = mx.G * i / cps, b = mx.G * (i + 1) / cps;
+            mx.cs.push_back(sl);
+            mx.g0.push_back(a);
+            mx.ng.push_back(b - a);
+            mx.woff.push_back(w);
+            mx.wlen.push_back((size_t)(b - a) * (mx.kc[sl] / 256) * 3 * UNIT);
+            w += mx.wlen.back();
+            ymax = std::max(ymax, (size_t)(b - a) * 8);
+            if (b == a) throw std::runtime_error("dflash2 npu: Q4_K matrix too small for 16 channels");
+        }
+        size_t xo = 0;
+        for (int c = 0; c < NCH; c++) {
+            auto it = std::find_if(mx.xv.begin(), mx.xv.end(), [&](const std::array<int, 3>& v) { return v[0] == mx.cs[c] && v[1] == mx.ng[c]; });
+            if (it == mx.xv.end()) {
+                mx.xv.push_back({mx.cs[c], mx.ng[c], (int)xo});
+                xo += (size_t)mx.hdru[mx.cs[c]] * UNIT;
+                it = mx.xv.end() - 1;
+            }
+            mx.xoff.push_back((size_t)(*it)[2]);
+        }
+        mx.y_units = ymax;
+        mx.ch_bytes = 0;
+        mx.off = s.wt_bytes;
+        s.wt_bytes += (w + 4095) / 4096 * 4096;
+        s.io_bytes = std::max(s.io_bytes, mx.y_units * YU * 4 * NCH);
+        s.x_bytes = std::max(s.x_bytes, xo);
+        s.m.push_back(std::move(mx));
+        return (int)s.m.size() - 1;
+    }
     mx.nsl = (K + KMAX - 1) / KMAX;
     if (K % mx.nsl || (K / mx.nsl) % 256) throw std::runtime_error("dflash2 npu: K does not split into 256-column slices");
     mx.ks = K / mx.nsl;
@@ -150,10 +221,29 @@ int npu_matmul::add(const std::vector<part>& parts, int K) {
 
 void npu_matmul::commit() {
     impl& s = *p_;
-    s.io = s.app.create_bo_buffer<uint8_t>(s.io_bytes);
+    s.x_base = (s.io_bytes + 4095) / 4096 * 4096;
+    s.io = s.app.create_bo_buffer<uint8_t>(s.x_base + std::max<size_t>(s.x_bytes, 4096));
+    std::memset(s.io.data(), 0, s.io.size());
     s.wt = s.app.create_bo_buffer<uint8_t>(s.wt_bytes);
     std::memset(s.wt.data(), 0, s.wt_bytes);
     for (auto& mx : s.m) {
+        if (mx.q4k) {
+            // row block rb of the matrix -> its part's blocks
+            std::vector<const uint8_t*> rbmap;
+            for (auto& p : mx.parts)
+                for (int r = 0; r < p.N / 32; r++) rbmap.push_back(p.data + (size_t)r * (mx.K / 256) * UNIT);
+            const int RB = (int)rbmap.size();
+#pragma omp parallel for schedule(static)
+            for (int c = 0; c < NCH; c++) {
+                const int sl = mx.cs[c], cb0 = mx.k0[sl] / 256, ncb = mx.kc[sl] / 256;
+                uint8_t* d = s.wt.data() + mx.off + mx.woff[c];
+                for (int g = mx.g0[c]; g < mx.g0[c] + mx.ng[c]; g++)
+                    for (int cb = 0; cb < ncb; cb++)
+                        for (int b = 0; b < 3; b++, d += UNIT)
+                            if (3 * g + b < RB) inkling2_host::q4k_to_npu(d, rbmap[3 * g + b] + (size_t)(cb0 + cb) * UNIT);
+            }
+            continue;
+        }
         const int kb = mx.K / 8;
         // row r of the matrix -> its part and row there
         std::vector<std::pair<const uint8_t*, int>> rowmap;
@@ -345,6 +435,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     impl& s = *p_;
     matrix& mx = s.m.at(id);
     if (T < 1 || T > 8) throw std::runtime_error("dflash2 npu: T must be 1 .. 8");
+    if (mx.q4k) { run_q4k(id, X, T, Y, ldy); return; }
     const auto t0 = std::chrono::steady_clock::now();
     // x -> [64-column chunk][token 8][64] bf16 in every channel's header of every slice
     std::vector<uint16_t> xs((size_t)mx.ks * 8);
@@ -359,7 +450,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
-    const std::array<size_t, 6> key = {(size_t)mx.nsl, (size_t)mx.hdr, (size_t)mx.npc, (size_t)mx.ncb, mx.y_units, mx.ch_bytes};
+    const std::vector<size_t> key = {0, (size_t)mx.nsl, (size_t)mx.hdr, (size_t)mx.npc, (size_t)mx.ncb, mx.y_units, mx.ch_bytes};
     auto it = s.shape_app.find(key);
     if (it == s.shape_app.end()) {
         it = s.shape_app.emplace(key, s.am->create_app()).first;
@@ -403,6 +494,75 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     s.nruns++;
     s.wbytes += (double)mx.ch_bytes * NCH;
+}
+
+void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
+    impl& s = *p_;
+    matrix& mx = s.m.at(id);
+    const auto t0 = std::chrono::steady_clock::now();
+    // header + x ([64-column chunk][token 8][64] bf16) of every slice and group count, once each
+    for (const auto& v : mx.xv) {
+        const int sl = v[0], kc = mx.kc[sl], k0 = mx.k0[sl];
+        uint8_t* at = s.io.data() + s.x_base + v[2];
+        int32_t* h = (int32_t*)at;
+        std::memset(at, 0, X_OFF);
+        h[0] = OP_PROJ8; h[1] = v[1]; h[2] = kc / 256; h[3] = 1;
+        uint16_t* xs = (uint16_t*)(at + X_OFF);
+        for (int t = 0; t < 8; t++)
+            for (int k = 0; k < kc; k++) xs[((size_t)(k / 64) * 8 + t) * 64 + k % 64] = t < T ? f2bf(X[(size_t)t * mx.K + k0 + k]) : (uint16_t)0;
+        s.io.sync_range_to_device_exact(s.x_base + v[2], (size_t)X_OFF + (size_t)kc * 16);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    std::vector<size_t> key = {1, (size_t)id};
+    auto it = s.shape_app.end();
+    {
+        // the five layers' matrices of one kind share their shape: key on everything the sequence holds but the weight base
+        key.assign({1, (size_t)mx.K, mx.y_units});
+        for (int c = 0; c < NCH; c++) { key.push_back(mx.woff[c]); key.push_back(mx.wlen[c]); key.push_back(mx.xoff[c]); key.push_back(mx.ng[c]); key.push_back(mx.hdru[mx.cs[c]]); }
+        it = s.shape_app.find(key);
+    }
+    if (it == s.shape_app.end()) {
+        it = s.shape_app.emplace(key, s.am->create_app()).first;
+        npu_sequence* seq = it->second.seq();
+        seq->clear_cmds();
+        for (int c = 0; c < NCH; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.y_units * YU)}, {1, 1, 1, (uint32_t)((size_t)mx.ng[c] * 8 * YU)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(4, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)((s.x_base + mx.xoff[c]) / 4)}, {1, 1, 1, (uint32_t)((size_t)mx.hdru[mx.cs[c]] * UNIT / 4)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)mx.woff[c]}, {1, 1, 1, (uint32_t)mx.wlen[c]}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->cmds2seq();
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    xrt::run run = it->second.create_run(s.io, bound_arg{&s.wt, mx.off});
+    run.start();
+    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: Q4_K run did not complete");
+    s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
+    const auto t3 = std::chrono::steady_clock::now();
+    const float* y = (const float*)s.io.data();
+    for (int t = 0; t < T; t++) std::memset(Y + (size_t)t * ldy, 0, (size_t)mx.N * 4);
+    for (int c = 0; c < NCH; c++)
+        for (int j = 0; j < mx.ng[c]; j++) {
+            const int row0 = 96 * (mx.g0[c] + j), n = std::min(96, mx.N - row0);
+            for (int t = 0; t < T; t++) {
+                const float* u = y + ((size_t)c * mx.y_units + (size_t)j * 8 + t) * YU;
+                float* yo = Y + (size_t)t * ldy + row0;
+                for (int i = 0; i < n; i++) yo[i] += u[i];
+            }
+        }
+    size_t wb = 0;
+    for (int c = 0; c < NCH; c++) wb += mx.wlen[c];
+    s.t_pre += std::chrono::duration<double>(t1 - t0).count();
+    s.t_seq += std::chrono::duration<double>(t2 - t1).count();
+    s.t_dev += std::chrono::duration<double>(t3 - t2).count();
+    mx.dev += std::chrono::duration<double>(t3 - t2).count();
+    mx.prep += std::chrono::duration<double>(t1 - t0).count();
+    mx.runs++;
+    mx.bytes += (double)wb;
+    s.secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    s.nruns++;
+    s.wbytes += (double)wb;
 }
 
 }  // namespace dflash2

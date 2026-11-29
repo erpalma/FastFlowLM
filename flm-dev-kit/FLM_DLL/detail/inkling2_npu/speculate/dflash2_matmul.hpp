@@ -2,8 +2,9 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file dflash2_matmul.hpp
-/// \brief the drafter's matrix products on the NPU: bfp16ebs8 weights x up to 8 token rows (OP_GEMMB of the verify
-///        overlay, the native 8x8x8 mmul with the weights streamed once), see FLM_Xclbin/Inkling2/verify_layer
+/// \brief the drafter's matrix products on the NPU: bfp16ebs8 (OP_GEMMB) or Q4_K (OP_PROJ8, dequant shared by the 8
+///        rows) weights x up to 8 token rows of the verify overlay, the native 8x8x8 mmul with the weights streamed once,
+///        see FLM_Xclbin/Inkling2/verify_layer
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +36,7 @@ public:
     /// \brief per matrix (add() order): runs, device seconds, host prep seconds, bytes of weights streamed
     struct matrix_stats { long long runs = 0; double dev = 0, prep = 0, bytes = 0; int N = 0, K = 0; };
     matrix_stats stats(int id) const;
+    void reset_stats();   //!< all counters (per matrix, totals, attention) to zero
     int matrices() const;
     double seconds_attn() const;
     long long attn_runs() const;
@@ -48,6 +50,7 @@ public:
     double weight_bytes() const;
 
 private:
+    void run_q4k(int id, const float* X, int T, float* Y, int ldy);
     struct impl;
     std::unique_ptr<impl> p_;
 };
