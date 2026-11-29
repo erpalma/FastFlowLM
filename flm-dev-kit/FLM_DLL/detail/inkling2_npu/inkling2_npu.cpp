@@ -490,6 +490,10 @@ void inkling2_npu::rollback(int keep) {
     });
 }
 
+bool inkling2_npu::last_verify_on_npu() const { return this->_impl->v8_active; }
+
+bool inkling2_npu::decode_on_npu() const { return this->_impl->fused != nullptr; }
+
 bool inkling2_npu::read_taps(int pos, int n, float* dst) {
     Impl* d = this->_impl;
     if (!d->taps.has(pos, n)) return false;

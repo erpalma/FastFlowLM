@@ -122,6 +122,12 @@ harness: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
+# tools/inkling2_e2e_run.cpp: end-to-end DFlash2 speculation on the NPU (target engine + NPU drafter) vs plain decode
+e2e: all
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/inkling2_e2e_run tools/inkling2_e2e_run.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
 # tools/inkling2_fused_probe.cpp: NPU decode (inkling2_fused) step by step against the host decode trace
 fprobe: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2fprobe tools/inkling2_fused_probe.cpp \
@@ -163,7 +169,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories mmprobe harness probe fprobe v8probe lmprobe vprobe
+.PHONY: all clean directories mmprobe harness e2e probe fprobe v8probe lmprobe vprobe
 
 else
 

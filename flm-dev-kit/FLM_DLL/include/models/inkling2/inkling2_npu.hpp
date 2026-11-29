@@ -120,6 +120,11 @@ public:
     /// \return false if any of them is not kept
     bool read_taps(int pos, int n, float* dst);
 
+    /// \brief whether the last verify() ran on the NPU (until the following rollback()), and whether forward() decodes
+    ///        on the NPU; false means the host model ran it (measurement guard)
+    bool last_verify_on_npu() const;
+    bool decode_on_npu() const;
+
     /// \brief the placeholder token the prompt repeats once per image cell
     static constexpr int image_token_id = 200054;
 
