@@ -320,6 +320,18 @@ extern std::function<void(int slot, const char* tag, const float* x, int n)> dec
 /// \brief one token of a loop pass input: rms_norm(control(x, message m)) * g (the NPU decode's controller step)
 void control_norm(const float* x, const float* m, const loop_ctrl& c, const float* g, float* out);
 
+/// \brief control_norm of up to NJ controllers x TB rows in one OpenMP region (the verify's 8 rows): row k of job j:
+///        y[k] = rms_norm(control(x[k], m[k], *c)) * g, bit-identical to control_norm; each controller's weights read once
+struct ctrl_rows {
+    static constexpr int TB = 8, NJ = 4;
+    const loop_ctrl* c;
+    const float* g;
+    const float* x[TB];
+    const float* m[TB];
+    float* y[TB];
+};
+void control_norm_rows(const ctrl_rows* jobs, int nj, int T);
+
 /// \brief routed experts of some rows without the weights: z = down(situ(gate_up x)) for n experts, expert i on count[i]
 ///        consecutive rows of x [rows][D] (z [rows][D]); `threads` OpenMP threads, 0: the current team (the verify's host share of a visit)
 void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z, int threads);

@@ -190,7 +190,7 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     const auto T0 = now();
     const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
     const int n0 = this->v8->n_run;
-    const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post;
+    const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post, d0 = this->lmh8->t_dec, bc0 = this->v8->t_bcopy, bs0 = this->v8->t_bsync;
     const double h0 = this->v8->t_host, m0 = this->v8->t_merge, rt0 = this->v8->t_route;
     const int ho0 = this->v8->hovf, hk0 = this->v8->hk_sum, hn0 = this->v8->hn_sum, hu0 = this->v8->hnu_sum, hv0 = this->v8->hvisits;
     std::vector<double> tb0(this->v8->t_by, this->v8->t_by + 512);
@@ -215,12 +215,15 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     }
     const auto T2 = now();
     this->lmh8->start((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, D);
+    // the commit (host copies of the verify's blocks into the decode state) while the lm_head window runs: its BOs are not
+    // the window's
+    const auto Tc0 = now();
+    this->v8->commit(VERIFY_ROWS);
+    const auto Tc1 = now();
     this->lmh8->finish(logits, VOCAB_PAD);
-    const auto T3 = now();
     for (int t = 0; t < VERIFY_ROWS; t++)
         for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
-    this->v8->commit(VERIFY_ROWS);
-    const auto T4 = now();
+    const auto T3 = now();
     if (this->taps.on()) {
         std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);
         this->v8->tap_rows(VERIFY_ROWS, tp.data(), (size_t)NTAP * D);
@@ -230,9 +233,9 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     }
     if (tm) {
         const auto T5 = now();
-        std::fprintf(stderr, "v8 time: begin %.1f apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f commit %.1f taps %.1f total %.1f ms\n",
-                     ms(T0, T1), ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
-                     this->v8->n_run - n0, ms(T2, T3), ms(T3, T4), ms(T4, T5), ms(T0, T5));
+        std::fprintf(stderr, "v8 time: begin %.1f (copy %.1f, sync %.1f) apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f (commit %.1f, y decode %.1f inside) taps %.1f total %.1f ms\n",
+                     ms(T0, T1), this->v8->t_bcopy - bc0, this->v8->t_bsync - bs0, ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
+                     this->v8->n_run - n0, ms(T2, T3), ms(Tc0, Tc1), 1e3 * (this->lmh8->t_dec - d0), ms(T3, T5), ms(T0, T5));
         if (const int hv = this->v8->hvisits - hv0)
             std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f%s\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
                          (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv,

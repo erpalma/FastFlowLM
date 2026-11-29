@@ -1370,6 +1370,76 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
     rms_norm(out, y->data(), g, D);
 }
 
+void control_norm_rows(const ctrl_rows* jobs, int nj, int T) {
+    // control()'s steps with the same per-element arithmetic (bit-identical to control_norm per row), the team split
+    // over rank blocks / column blocks instead of rows: each controller's weights are read once for all T rows
+    constexpr int TB = ctrl_rows::TB;
+    static thread_local std::vector<u16> xm, gb;
+    static thread_local std::vector<float> gf, yy;
+    xm.resize((size_t)nj * TB * 2 * D);
+    gb.resize((size_t)nj * TB * RANK);
+    gf.resize((size_t)nj * TB * RANK);
+    yy.resize((size_t)nj * TB * D);
+    const ctrl_bf16* W[ctrl_rows::NJ];
+    for (int j = 0; j < nj; j++) W[j] = &ctrl_weights(*jobs[j].c);
+    u16* const xmp = xm.data();
+    u16* const gbp = gb.data();
+    float* const gfp = gf.data();
+    float* const yyp = yy.data();
+    #pragma omp parallel
+    {
+        #pragma omp for collapse(2) schedule(static)
+        for (int j = 0; j < nj; j++)
+            for (int k = 0; k < T; k++) {
+                const float* x = jobs[j].x[k];
+                const float* m = jobs[j].m[k];
+                const __m512 ix = _mm512_set1_ps(1.0f / std::sqrt(dot(x, x, D) / D + EPS));
+                const __m512 im = _mm512_set1_ps(1.0f / std::sqrt(dot(m, m, D) / D + EPS));
+                u16* row = xmp + ((size_t)j * TB + k) * 2 * D;
+                for (int i = 0; i < D; i += 16) {
+                    _mm256_storeu_si256((__m256i*)(row + i), to_bf16x16(_mm512_mul_ps(ix, _mm512_loadu_ps(x + i))));
+                    _mm256_storeu_si256((__m256i*)(row + D + i), to_bf16x16(_mm512_mul_ps(im, _mm512_loadu_ps(m + i))));
+                }
+            }
+        #pragma omp for collapse(2) schedule(static)
+        for (int j = 0; j < nj; j++)
+            for (int nb = 0; nb < RANK / 4; nb++)   // T < 16: gemm_nt_bf16 runs serial in this task
+                gemm_nt_bf16(gfp + (size_t)j * TB * RANK + nb * 4, RANK, xmp + (size_t)j * TB * 2 * D, 2 * D,
+                             W[j]->down.data() + (size_t)nb * 4 * 2 * D, 2 * D, T, 4, 2 * D);
+        #pragma omp for collapse(2) schedule(static)
+        for (int j = 0; j < nj; j++)
+            for (int i = 0; i < T * RANK; i++) gbp[(size_t)j * TB * RANK + i] = f2bf(gfp[(size_t)j * TB * RANK + i]);
+        #pragma omp for collapse(2) schedule(static)
+        for (int j = 0; j < nj; j++)
+            for (int i = 0; i < D; i += 16) {
+                const uint32_t* gp = reinterpret_cast<const uint32_t*>(gbp + (size_t)j * TB * RANK);   // rank pairs
+                __m512 f[TB], a[TB];
+                for (int k = 0; k < TB; k++) f[k] = a[k] = _mm512_setzero_ps();
+                auto tile = [&](auto n) {
+                    for (int r = 0; r < RANK / 2; r++) {
+                        const __m512bh fv = (__m512bh)_mm512_loadu_si512(W[j]->f.data() + ((size_t)r * D + i) * 2);
+                        const __m512bh av = (__m512bh)_mm512_loadu_si512(W[j]->a.data() + ((size_t)r * D + i) * 2);
+                        for (int k = 0; k < (int)n; k++) {
+                            const __m512bh gr = (__m512bh)_mm512_set1_epi32((int)gp[(size_t)k * RANK / 2 + r]);
+                            f[k] = _mm512_dpbf16_ps(f[k], gr, fv);
+                            a[k] = _mm512_dpbf16_ps(a[k], gr, av);
+                        }
+                    }
+                };
+                if (T == TB) tile(std::integral_constant<int, TB>());
+                else tile(T);
+                for (int k = 0; k < T; k++) {
+                    const __m512 xv = _mm512_loadu_ps(jobs[j].x[k] + i);
+                    _mm512_storeu_ps(yyp + ((size_t)j * TB + k) * D + i,
+                                     _mm512_fmadd_ps(tanh16(a[k]), _mm512_loadu_ps(jobs[j].m[k] + i), _mm512_fnmadd_ps(tanh16(f[k]), xv, xv)));
+                }
+            }
+        #pragma omp for collapse(2) schedule(static)
+        for (int j = 0; j < nj; j++)
+            for (int k = 0; k < T; k++) rms_norm(jobs[j].y[k], yyp + ((size_t)j * TB + k) * D, jobs[j].g, D);
+    }
+}
+
 void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z, int threads) {
     int M = 0;
     std::vector<int> start(n + 1, 0);

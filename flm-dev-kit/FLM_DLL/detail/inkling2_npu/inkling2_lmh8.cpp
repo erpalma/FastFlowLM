@@ -16,6 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "inkling2_launch.hpp"
 
@@ -60,6 +61,7 @@ struct inkling2_lmh8::impl {
     xrt::runlist rl;
     int T = 0;
     std::chrono::steady_clock::time_point t0;
+    std::vector<float> cap;   // SOFTCAP tanh(y / SOFTCAP) per bf16 bit pattern (y is bf16: a table, same values as the formula)
 };
 
 inkling2_lmh8::inkling2_lmh8(npu_xclbin_manager* npu, const std::string& xclbin, const std::string& switches, const qmat& q) : p_(new impl) {
@@ -71,6 +73,8 @@ inkling2_lmh8::inkling2_lmh8(npu_xclbin_manager* npu, const std::string& xclbin,
     s.wb = s.app.create_bo_buffer<uint8_t>(wbytes);
     s.y = s.app.create_bo_buffer<uint16_t>((size_t)ROUNDS * 8192);
     s.xb = s.app.create_bo_buffer<uint8_t>(2 * XT);
+    s.cap.resize(65536);
+    for (int u = 0; u < 65536; u++) s.cap[u] = SOFTCAP * std::tanh(bf2f((uint16_t)u) / SOFTCAP);
     std::memset(s.y.data(), 0xFF, s.y.size() * 2);
     std::memset(s.xb.data(), 0, s.xb.size());
     // the q4nx Q8_0 block (32 rows x 256 columns, 8704 B): per round, per column, stream a (row blocks 0, 1 of the column's 4),
@@ -169,11 +173,12 @@ void inkling2_lmh8::finish(float* logits, size_t ld) {
     t_dev += std::chrono::duration<double>(t2 - s.t0).count();
     const uint16_t* y = s.y.data();
     const int T = s.T;
+    const float* cap = s.cap.data();
 #pragma omp parallel for schedule(static)
     for (int row = 0; row < VOCAB; row++) {
         const int r = row / M_PER_ROUND, col = (row % M_PER_ROUND) / 128, core = (row % 128) / 32, rt = (row % 32) / 8, ri = row % 8;
         const uint16_t* yp = y + (size_t)r * 8192 + col * 1024 + core * 256 + rt * 64 + ri;
-        for (int t = 0; t < T; t++) logits[(size_t)t * ld + row] = SOFTCAP * std::tanh(bf2f(yp[t * 8]) / SOFTCAP);
+        for (int t = 0; t < T; t++) logits[(size_t)t * ld + row] = cap[yp[t * 8]];
     }
     t_dec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
     n++;

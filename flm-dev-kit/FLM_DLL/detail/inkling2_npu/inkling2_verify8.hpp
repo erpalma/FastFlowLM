@@ -80,10 +80,11 @@ public:
     bool chain = false;
     /// \brief the fused engine's io blocks on the host are current (set by commit; the owner clears it when the engine decodes)
     bool mirror_ok = false;
+    bool io_init = false;   // the io had its one full sync (the constructor's headers)
     /// \brief true: every run brings the whole io back (tests); false: only the ranges the host reads (`want`)
     bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
-    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0, t_host = 0, t_merge = 0;
+    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0, t_host = 0, t_merge = 0, t_bcopy = 0, t_bsync = 0;
     /// \brief the host's share of each visit's experts (INKLING2_V8_HOST = c, default 16 (A/B: hc 8 .. 24, 16 fastest), 0: none):
     ///        with c > 0 and the hub routing a visit's MoE step is two runs (router + routing, then the expert rounds); the NPU takes union slots [0, 8 k), k = min(hr, ceil((nu - c) / 8)),
     ///        the host the rest on `hthreads` threads while the rounds run, its y written into the slots after them

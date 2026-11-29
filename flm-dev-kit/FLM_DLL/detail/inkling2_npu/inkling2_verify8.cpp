@@ -309,18 +309,30 @@ void inkling2_verify8::begin(const int* ids) {
                 h[0] = OP_ATTN; h[1] = pp; h[2] = I.glob; memcpy(h + 3, &tau, 4); h[4] = I.glob ? pp : std::min(pp, SWA); h[5] = !I.glob; h[6] = g;
             }
         }
-        // the committed blocks into blocks 0 .. 8 (conv taps, ring rows, residual / queries)
-        size_t ca, cf;
-        blk_bytes(j, ca, cf);
-        if (!this->mirror_ok) {
+    }
+    // the committed blocks into blocks 0 .. 8 (conv taps, ring rows, residual / queries), per app on the team, each app's A and F
+    // blocks flushed while hot
+    static const bool full = getenv("INKLING2_V8_BEGIN_FULL") != nullptr;
+    const bool sel = !full && this->io_init;   // first use: one sync of all below (the constructor's headers)
+    const auto tb0 = std::chrono::steady_clock::now();
+    if (!this->mirror_ok)
+        for (int j = 0; j < inkling2_fused::NAPP; j++) {
+            size_t ca, cf;
+            blk_bytes(j, ca, cf);
             this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, ca, this->F.BA[j]);
             this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, cf, this->F.BF[j]);
         }
+#pragma omp parallel for schedule(dynamic)
+    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+        size_t ca, cf;
+        blk_bytes(j, ca, cf);
         for (int t = 0; t < 9; t++) {
             memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], ca);
             memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
         }
+        if (sel) sync_range(this->BA[j], this->BF[j] + 9 * this->BSF[j] - this->BA[j]);
     }
+    this->t_bcopy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
     {
         const int j = inkling2_fused::NAPP;
         for (int t = 0; t < NB; t++) {
@@ -342,8 +354,19 @@ void inkling2_verify8::begin(const int* ids) {
         memcpy(io_ + this->BP[k], fio + this->F.BP[k], (size_t)Cp.nq * D * 4);
     }
     memcpy(io_ + this->BM, fio + this->F.BM, (size_t)cfg_M8().nq * D * 4);
-    this->io.sync_to_device();
+    const auto ts0 = std::chrono::steady_clock::now();
+    if (!sel) this->io.sync_to_device();
+    else {
+        // the rest of what this wrote: the rows' h0, the headers (MHV .. the first block), the pass / M blocks, the Z blocks
+        for (int t = 0; t < NB; t++) sync_range(st(t), (size_t)D * 4);
+        sync_range(this->MHV, this->BA[0] - this->MHV);
+        for (int k = 0; k < NPASS - 1; k++) sync_range(this->BP[k], (size_t)cfg_P8(CORE0 + (k + 1) * (CORE1 - CORE0)).nq * D * 4);
+        sync_range(this->BM, (size_t)cfg_M8().nq * D * 4);
+        sync_range(this->BA[inkling2_fused::NAPP], 9 * this->BSA[inkling2_fused::NAPP]);
+    }
+    this->t_bsync += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
     this->mirror_ok = true;
+    this->io_init = true;
     if (this->track) snapshot();
 }
 
@@ -858,6 +881,32 @@ void inkling2_verify8::host_attn_ctrl(int j) {
     const auto I = inkling2_fused::info(j);
     const layer_weights& L = this->F.w.layer[I.il];
     uint8_t* io_ = this->io.data();
+    static const bool rows = getenv("INKLING2_V8_CTRL_ROWS") != nullptr;   // A/B: one control_norm task per (row, controller)
+    if (!rows) {
+        // the 3 controllers x 8 rows in one region, each controller's weights read once
+        static thread_local std::vector<float> ys((size_t)3 * NB * D);
+        ctrl_rows jb[3];
+        for (int k = 0; k < 3; k++) {
+            jb[k].c = &L.ctrl[k];
+            jb[k].g = I.glob ? L.qkv_norm[k] : L.attn_norm;
+            for (int t = 0; t < NB; t++) {
+                jb[k].x[t] = (const float*)(io_ + xc(t) + (I.glob ? (size_t)k * CQ : 0));
+                jb[k].m[t] = (const float*)(io_ + msg(t, I.il, k));
+                jb[k].y[t] = ys.data() + ((size_t)k * NB + t) * D;
+            }
+        }
+        control_norm_rows(jb, 3, NB);
+        const float* y0 = ys.data();
+#pragma omp parallel for schedule(static) collapse(2)
+        for (int t = 0; t < NB; t++)
+            for (int k = 0; k < 3; k++) {
+                const float* y = y0 + ((size_t)k * NB + t) * D;
+                for (int i = 0; i < 36; i++) {
+                    u16* d = (u16*)(io_ + this->XR + (size_t)k * XRS + (size_t)i * 1024 + (size_t)t * 128);
+                    for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
+                }
+            }
+    } else {
 #pragma omp parallel for schedule(static) collapse(2)
     for (int t = 0; t < NB; t++)
         for (int k = 0; k < 3; k++) {
@@ -870,6 +919,7 @@ void inkling2_verify8::host_attn_ctrl(int j) {
                 for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
             }
         }
+    }
     sync_range(this->XR, 3 * XRS);
 }
 
@@ -879,10 +929,24 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
     const layer_weights& L = this->F.w.layer[I.il];
     uint8_t* io_ = this->io.data();
     if (this->hroute || this->hrcheck) this->hs.xr.resize((size_t)NB * D);
+    static const bool rows = getenv("INKLING2_V8_CTRL_ROWS") != nullptr;
+    static thread_local std::vector<float> ys((size_t)NB * D);
+    if (!rows) {
+        ctrl_rows jb;
+        jb.c = &L.ctrl[3];
+        jb.g = L.ffn_norm;
+        for (int t = 0; t < NB; t++) {
+            jb.x[t] = (const float*)(io_ + this->XFV + (size_t)t * XFS);
+            jb.m[t] = (const float*)(io_ + msg(t, I.il, 3));
+            jb.y[t] = ys.data() + (size_t)t * D;
+        }
+        control_norm_rows(&jb, 1, NB);
+    }
+    float* const y0 = ys.data();
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < NB; t++) {
-        float y[D];
-        control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
+        float* y = y0 + (size_t)t * D;
+        if (rows) control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
         if (this->hroute || this->hrcheck) memcpy(this->hs.xr.data() + (size_t)t * D, y, (size_t)D * 4);
         for (int i = 0; i < 36; i++) {
             u16* h = (u16*)(io_ + this->R8H + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
