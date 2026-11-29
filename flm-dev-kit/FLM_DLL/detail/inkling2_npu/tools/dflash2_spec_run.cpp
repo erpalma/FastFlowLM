@@ -202,22 +202,32 @@ static int spec(int argc, char** argv) {
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
     if (npu && std::getenv("DFLASH2_BENCH")) {   // per-run latency of single matrices, back to back (min / median of 100)
-        std::vector<float> X((size_t)8 * 6912, 0.5f), Y((size_t)8 * 13824);
-        const char* nm[6] = {"qkv", "o", "gu", "down", "adyn", "mdyn"};
-        for (int c = 0; c < 6; c++) {
+        std::vector<float> X((size_t)8 * 9216, 0.5f), Y((size_t)8 * 13824);
+        const char* nm[8] = {"qkv", "o", "gu", "down", "adyn", "mdyn", "fc", "kv"};
+        for (int ci = 0; ci < 8; ci++) {
+            const int c = ci < 6 ? ci : 24 + ci;   // ids 30 (fc), 31 (kv)
             std::vector<double> ts;
             const int K = npu->stats(c).K;
             (void)K;
             const double gap = std::getenv("DFLASH2_GAP_US") ? std::atof(std::getenv("DFLASH2_GAP_US")) : 0.0;
             for (int i = 0; i < 100; i++) {
+                if (std::getenv("DFLASH2_THRASH")) {   // evict the caches: sweep 256 MB
+                    static std::vector<char> big(256u << 20, 1);
+                    long sum = 0;
+#pragma omp parallel for reduction(+ : sum)
+                    for (size_t j = 0; j < big.size(); j += 64) { sum += big[j]; big[j]++; }
+                    if (sum == 42) std::printf(" ");
+                }
                 if (gap > 0) { const auto tg = clk::now(); while (since(tg) * 1e6 < gap) {} }   // host work between the runs
                 const auto t0 = clk::now();
                 npu->run(c, X.data(), 8, Y.data(), 13824);
                 ts.push_back(since(t0) * 1e3);
             }
+            const double first = ts[0];
             std::sort(ts.begin(), ts.end());
             const auto st = npu->stats(c);
-            std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run)\n", nm[c], ts[0], ts[50], st.bytes / st.runs / 1e6);
+            std::printf("bench %-5s first run %.3f ms\n", nm[ci], first);
+            std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run)\n", nm[ci], ts[0], ts[50], st.bytes / st.runs / 1e6);
         }
     }
     tap_sink taps;
