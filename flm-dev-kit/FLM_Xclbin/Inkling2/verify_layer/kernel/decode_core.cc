@@ -138,29 +138,87 @@ static __attribute__((noinline)) v16 tanh_f32(v16 x) {
     return fmul(num, r);
 }
 
-struct pade { v16 num, den; };
-static __attribute__((noinline)) pade pade_nd(v16 x) {
-    x = aie::max(aie::min(x, 4.97f), -4.97f);
-    const v16 x2 = fmul(x, x);
+// situ on 32 lanes: fp32 values as accum<accfloat, 32>; a product of two such values is 3 bf16 x bf16 -> fp32 products of
+// the values' (hi, lo) bf16 splits (error ~ 2^-16), where the API's fp32 multiply is 9 products + 8 adds per 16 lanes.
+using a32 = aie::accum<accfloat, 32>;
+using b32 = aie::vector<bf16, 32>;
+struct sp32 { b32 h, l; };
+static inline __attribute__((always_inline)) sp32 split32(const a32& a) {
+    sp32 s;
+    s.h = a.to_vector<bf16>();
+    s.l = aie::msc(a, s.h, aie::broadcast<bf16, 32>(1.0f)).to_vector<bf16>();
+    return s;
+}
+static inline __attribute__((always_inline)) a32 cacc(float c) { a32 a; a.from_vector(aie::broadcast<float, 32>(c)); return a; }
+static inline __attribute__((always_inline)) a32 mac3(a32 acc, const sp32& a, const sp32& b) {
+    acc = aie::mac(acc, a.h, b.h);
+    acc = aie::mac(acc, a.h, b.l);
+    return aie::mac(acc, a.l, b.h);
+}
+static inline __attribute__((always_inline)) a32 mul3(const sp32& a, const sp32& b) {
+    a32 acc = aie::mul(a.h, b.h);
+    acc = aie::mac(acc, a.h, b.l);
+    return aie::mac(acc, a.l, b.h);
+}
+struct pade { a32 num, den; };
+// [7/6] Pade of tanh at x (|x| <= 4.97): num / den
+static __attribute__((noinline)) pade pade_nd(const float* __restrict v, float sc, float lim) {
+    aie::vector<float, 32> xv = aie::load_v<32>(v);
+    xv = aie::max(aie::min(xv, lim), -lim);
+    a32 xa; xa.from_vector(xv);
+    sp32 x0 = split32(xa), x;
+    {   // x = x0 * sc (sc = c_h + c_l)
+        const bf16 ch = (bf16)sc, cl = (bf16)(sc - (float)ch);
+        a32 t = aie::mul(x0.h, ch); t = aie::mac(t, x0.h, cl); t = aie::mac(t, x0.l, ch);
+        x = split32(t);
+    }
+    const b32 one = aie::broadcast<bf16, 32>(1.0f);
+    const sp32 x2 = split32(mul3(x, x));
+    a32 t = cacc(378.0f);
+    t = aie::mac(t, x2.h, one); t = aie::mac(t, x2.l, one);
+    sp32 ts = split32(t);
+    ts = split32(mac3(cacc(17325.0f), ts, x2));
+    ts = split32(mac3(cacc(135135.0f), ts, x2));
     pade r;
-    r.num = fmul(x, aie::add(fmul(x2, aie::add(fmul(x2, aie::add(x2, 378.0f)), 17325.0f)), 135135.0f));
-    r.den = aie::add(fmul(x2, aie::add(fmul(x2, aie::add(fmul(x2, 28.0f), 3150.0f)), 62370.0f)), 135135.0f);
+    r.num = mul3(x, ts);
+    const b32 c28 = aie::broadcast<bf16, 32>(28.0f);
+    a32 d = cacc(3150.0f);
+    d = aie::mac(d, x2.h, c28); d = aie::mac(d, x2.l, c28);
+    ts = split32(d);
+    ts = split32(mac3(cacc(62370.0f), ts, x2));
+    r.den = mac3(cacc(135135.0f), ts, x2);
     return r;
 }
-// h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 16; fp32, h rounded to bf16.
-// The three [7/6] Pade tanh (num / den, as tanh_f32) share one reciprocal: 1 + tanh = (den + num) / den, so
+// h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 32; h rounded to bf16.
+// The three [7/6] Pade tanh (num / den) share one reciprocal: 1 + tanh = (den + num) / den, so
 // h = 50 num1 num3 (den2 + num2) / (den1 den2 den3) (the identity tanh(g / 2) from tanh(g / 4) costs accuracy: KLD x 4)
 static __attribute__((noinline)) void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
     AIE_LOOP_NO_UNROLL
-    for (int k = 0; k < n; k += 16) {
-        const v16 gv = aie::load_v<16>(g + k), uv = aie::load_v<16>(u + k);
-        const pade p1 = pade_nd(fmul(gv, 0.25f)), p2 = pade_nd(fmul(gv, 0.5f)), p3 = pade_nd(fmul(uv, 0.04f));
-        const v16 den = fmul(fmul(p1.den, p2.den), p3.den);
-        v16 r = aie::inv(den);
-        r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
-        r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
-        const v16 nn = fmul(fmul(p1.num, p3.num), aie::add(p2.den, p2.num));
-        aie::store_v(h + k, aie::mul(fmul(nn, r), 50.0f).to_vector<bf16>());
+    for (int k = 0; k < n; k += 32) {
+        const pade p1 = pade_nd(g + k, 0.25f, 19.88f), p2 = pade_nd(g + k, 0.5f, 9.94f), p3 = pade_nd(u + k, 0.04f, 124.25f);
+        const sp32 d12 = split32(mul3(split32(p1.den), split32(p2.den)));
+        const a32 den = mul3(d12, split32(p3.den));
+        // 1 / den: the API inverse, one Newton step r += r (1 - den r)
+        const aie::vector<float, 32> dv = den.to_vector<float>();
+        aie::vector<float, 32> rv = aie::concat(aie::inv(dv.extract<16>(0)), aie::inv(dv.extract<16>(1)));
+        a32 ra; ra.from_vector(rv);
+        const sp32 rs = split32(ra), ds = split32(den);
+        a32 e = cacc(1.0f);
+        e = aie::msc(e, ds.h, rs.h); e = aie::msc(e, ds.h, rs.l); e = aie::msc(e, ds.l, rs.h);
+        const sp32 es = split32(e);
+        a32 rn = ra;
+        rn = aie::mac(rn, rs.h, es.h); rn = aie::mac(rn, rs.h, es.l); rn = aie::mac(rn, rs.l, es.h);
+        const sp32 r = split32(rn);
+        // 50 (den2 + num2)
+        const b32 one = aie::broadcast<bf16, 32>(1.0f), c50 = aie::broadcast<bf16, 32>(50.0f);
+        a32 sum = p2.den;
+        const sp32 n2 = split32(p2.num);
+        sum = aie::mac(sum, n2.h, one); sum = aie::mac(sum, n2.l, one);
+        const sp32 s0 = split32(sum);
+        a32 s50 = aie::mul(s0.h, c50); s50 = aie::mac(s50, s0.l, c50);
+        const sp32 a = split32(mul3(split32(p1.num), split32(p3.num)));
+        const sp32 nn = split32(mul3(a, split32(s50)));
+        aie::store_v(h + k, mul3(nn, r).to_vector<bf16>());
     }
 }
 
