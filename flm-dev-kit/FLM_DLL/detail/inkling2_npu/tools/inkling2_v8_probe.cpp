@@ -81,6 +81,7 @@ int main(int argc, char** argv) {
     }
     decode_trace = nullptr;
     inkling2_verify8 V(&mgr, argv[5], F);
+    V.sync_full = !getenv("V8_FAST");
     V.begin(row_ids);
     printf("rows:");
     for (int t = 0; t < 8; t++) printf(" %d", row_ids[t]);
@@ -94,6 +95,10 @@ int main(int argc, char** argv) {
         const auto I = inkling2_fused::info(j);
         printf("app %2d (layer %2d slot %2d %s%s):", j, I.il, I.slot, I.glob ? "global" : "swa", I.starts ? ", starts" : "");
         const auto t0 = std::chrono::steady_clock::now();
+        const double moe0 = V.t_by[32];
+        if (getenv("V8_CHAIN")) {
+            if (!V.run_app(j, stages)) { printf(" RUN FAILED\n"); return 3; }
+        } else
         for (int k = 0; k < 6; k++)
             if ((stages & order[k]) && !V.run_app(j, order[k])) { printf(" %s RUN FAILED\n", name[k]); return 3; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -153,8 +158,14 @@ int main(int argc, char** argv) {
                 ok &= sm >= 7;
             }
             if (nr) printf(" sel %d/%d", same, nr * TOPK);
+            {
+                std::vector<int> u;
+                for (int t = 0; t < 8; t++) if (const auto* s = ref(t, I.slot, "sel")) for (int b = 0; b < TOPK; b++) u.push_back((int)(*s)[b]);
+                std::sort(u.begin(), u.end());
+                printf(" nu %d", (int)(std::unique(u.begin(), u.end()) - u.begin()));
+            }
         }
-        printf(" | %.1f ms\n", ms);
+        printf(" | %.1f ms (moe %.2f)\n", ms, V.t_by[32] - moe0);
         fflush(stdout);
     }
     if (a1 + 1 == inkling2_fused::NAPP && dz) {
@@ -209,6 +220,7 @@ int main(int argc, char** argv) {
     }
     for (int b = 0; b < 128; b++)
         if (V.n_by[b]) printf("  steps %3d: %3d runs, %.3f ms/run\n", b, V.n_by[b], V.t_by[b] / V.n_by[b]);
+    printf("  host split (ms, %d runs): seq build %.1f, create_run %.1f, run %.1f, io sync %.1f\n", V.n_run, V.t_seq, V.t_create, V.t_run, V.t_sync);
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

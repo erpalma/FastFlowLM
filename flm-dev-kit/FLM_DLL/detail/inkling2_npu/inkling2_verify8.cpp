@@ -594,7 +594,9 @@ bool inkling2_verify8::submit(int stages) {
     const ert_cmd_state st = wait_run(run, 8000);
     if (st != ERT_CMD_STATE_COMPLETED) return false;
     const auto t2 = std::chrono::steady_clock::now();
-    this->io.sync_from_device();
+    if (this->sync_full) this->io.sync_from_device();
+    else
+        for (const auto& w : this->want) this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, w.second, w.first);
     const auto t3 = std::chrono::steady_clock::now();
     this->t_seq += std::chrono::duration<double, std::milli>(t1 - t0).count();
     this->t_run += std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -641,6 +643,17 @@ bool inkling2_verify8::run_seg(int j, int stages) {
     this->seq = this->app.seq();
     this->seq->clear_cmds();
     this->t_build = std::chrono::steady_clock::now();
+    // what the host reads after the run: a loop pass's controller inputs (A: the mixes' raw outputs, the messages after the
+    // completion; F: the FFN mix's), the final x
+    this->want.clear();
+    if (j < inkling2_fused::NAPP && inkling2_fused::info(j).pass > 0) {
+        if (stages & ST_A) {
+            this->want.push_back({this->XCV, (size_t)NB * XCS});
+            if (is_c(j)) this->want.push_back({this->MSGV, (size_t)NB * MSGS});
+        }
+        if (stages & ST_F) this->want.push_back({this->XFV, (size_t)NB * XFS});
+    }
+    if (stages & ST_Z) this->want.push_back({this->XZV, (size_t)NB * D * 2});
     if (stages & ST_A) add_A(j);
     if (stages & ST_PROJ) add_proj(j);
     if (stages & ST_ATTN) add_attn(j);

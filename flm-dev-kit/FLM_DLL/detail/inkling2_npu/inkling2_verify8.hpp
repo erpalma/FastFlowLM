@@ -64,6 +64,8 @@ public:
     std::vector<size_t> BSA, BSF;
     const uint8_t* io_data() const { return this->io.data(); }
     uint8_t* io_mut() { return this->io.data(); }
+    /// \brief true: every run brings the whole io back (tests); false: only the ranges the host reads (`want`)
+    bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
     double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0;
     int n_run = 0;
@@ -135,6 +137,7 @@ private:
     npu_app app;
     buffer<uint8_t> io, vw;
     int p = 0;
+    std::vector<std::pair<size_t, size_t>> want;
     int R_ROUNDS = 6;
     // vw per layer (units): router 144 (16 channels x 9), sinks 27, k conv 36, v conv 36, then the top-k header + bias
     static constexpr int U_ROUT = 0, U_SINK = 144, U_KC = 171, U_VC = 207, U_TH = 243, U_LAYER = 244;
