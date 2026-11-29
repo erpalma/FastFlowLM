@@ -45,6 +45,9 @@ public:
     ///        sends what changed
     virtual void attn_store(int layer, int pos, const float* k, const float* v) { (void)layer; (void)pos; (void)k; (void)v; }
     virtual void attn_flush() {}
+    /// \brief the ring is empty again: forget every slot's V row, so that the next stores encode their groups of 8 slots
+    ///        exactly as in a fresh ring (V^T shares an exponent over 8 slots; stale slots would change it)
+    virtual void attn_reset() {}
     /// \brief the context part of the attention of T <= 8 query rows Q[T][QD] (roped, times qscale): the keys at distance
     ///        1 .. L_t = min(a - base, 2047 - t) before position a. m[t][H]: the max score (log2 domain), l: the sum of 2^(s - m),
     ///        O[t][QD]: the sum of 2^(s - m) v, unnormalised; l = 0 when no key is visible

@@ -340,6 +340,11 @@ void npu_matmul::attn_store(int layer, int pos, const float* k, const float* v) 
     s.a_gdirty[(size_t)layer * (A_RING / 8) + slot / 8] = 1;
 }
 
+void npu_matmul::attn_reset() {
+    impl& s = *p_;
+    if (s.a_layers && !s.a_vm.empty()) std::fill(s.a_vm.begin(), s.a_vm.end(), 0.0f);
+}
+
 void npu_matmul::attn_flush() {
     impl& s = *p_;
     for (int layer = 0; layer < s.a_layers; layer++) {

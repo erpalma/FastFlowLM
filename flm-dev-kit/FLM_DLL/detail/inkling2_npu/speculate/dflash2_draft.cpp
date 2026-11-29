@@ -333,7 +333,10 @@ void drafter::set_backend(matmul_backend* mm) {
     mm->commit();
 }
 
-void drafter::reset() { p_->filled = p_->base = 0; }
+void drafter::reset() {
+    p_->filled = p_->base = 0;
+    if (p_->be) p_->be->attn_reset();   // drafts must not depend on an earlier request's context
+}
 int drafter::context_length() const { return p_->filled; }
 const drafter::phases& drafter::last_phases() const { return p_->ph; }
 const float* drafter::last_hidden() const { return p_->hn.data(); }
