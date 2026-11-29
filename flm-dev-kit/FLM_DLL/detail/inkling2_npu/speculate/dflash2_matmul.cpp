@@ -113,8 +113,16 @@ struct npu_matmul::impl {
     std::vector<float> a_vm;                 // [layer][ring slot][KVD]: V rows, for re-encoding groups of 8 slots
     std::vector<uint8_t> a_dirty;            // [layer][channel][unit]
     std::vector<uint8_t> a_gdirty;           // [layer][slot / 8]
-    double t_attn = 0;
+    double t_attn = 0, b_attn = 0;   // wall seconds, bytes streamed
     long long n_attn = 0;
+    // one run object per (executable, weight offset), restarted every time: building it (and the sub-buffer of the
+    // offset) costs more than the run's own submission
+    std::map<std::pair<const npu_app*, size_t>, xrt::run> runs;
+    xrt::run& run_for(npu_app& a, buffer<uint8_t>& o, buffer<uint8_t>& w, size_t off) {
+        auto it = runs.find({&a, off});
+        if (it == runs.end()) it = runs.emplace(std::make_pair(&a, off), a.create_run(o, bound_arg{&w, off})).first;
+        return it->second;
+    }
 };
 
 npu_matmul::npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin) : p_(new impl) {
@@ -136,13 +144,13 @@ npu_matmul::matrix_stats npu_matmul::stats(int id) const {
     return {m.runs, m.dev, m.prep, m.bytes, m.N, m.K};
 }
 long long npu_matmul::attn_runs() const { return p_->n_attn; }
-double npu_matmul::attn_run_bytes() const { return (double)NCH * A_CU * UNIT; }
+double npu_matmul::attn_run_bytes() const { return p_->n_attn ? p_->b_attn / p_->n_attn : 0.0; }
 double npu_matmul::seconds_attn() const { return p_->t_attn; }
 double npu_matmul::weight_bytes() const { return p_->wbytes; }
 int npu_matmul::matrices() const { return (int)p_->m.size(); }
 void npu_matmul::reset_stats() {
     impl& s = *p_;
-    s.t_pre = s.t_seq = s.t_dev = s.secs = s.wbytes = s.t_attn = 0;
+    s.t_pre = s.t_seq = s.t_dev = s.secs = s.wbytes = s.t_attn = s.b_attn = 0;
     s.nruns = s.n_attn = 0;
     for (auto& mx : s.m) { mx.runs = 0; mx.dev = mx.prep = mx.bytes = 0; }
 }
@@ -397,7 +405,7 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
         for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
         seq->cmds2seq();
     }
-    xrt::run run = it->second.create_run(s.a_io, bound_arg{&s.a_wt, (size_t)layer * NCH * A_CU * UNIT});
+    xrt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * NCH * A_CU * UNIT);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: attention run did not complete");
     s.a_io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)NCH * yc * 4, 0);
@@ -428,6 +436,7 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
                 }
             }
     s.n_attn++;
+    s.b_attn += (double)NCH / 2 * (2 * A_HDRU + 24 * (nbk[0] + nbk[1])) * UNIT;   // header + Q, 8 K + 16 K / V^T units per block
     s.t_attn += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -465,7 +474,7 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         seq->cmds2seq();
     }
     const auto t2 = std::chrono::steady_clock::now();
-    xrt::run run = it->second.create_run(s.io, bound_arg{&s.wt, mx.off});
+    xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: run did not complete");
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
@@ -535,7 +544,7 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
         seq->cmds2seq();
     }
     const auto t2 = std::chrono::steady_clock::now();
-    xrt::run run = it->second.create_run(s.io, bound_arg{&s.wt, mx.off});
+    xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: Q4_K run did not complete");
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);

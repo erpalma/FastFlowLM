@@ -236,8 +236,9 @@ static int spec(int argc, char** argv) {
             std::printf("pruned head: row decode vs lm_head max rel diff %.2e\n", e);
         }
         t = clk::now();
-        dr.set_vocab(ids, row);
-        std::printf("pruned drafter head: %zu of %d rows (%s), %.2f s\n", ids.size(), VOCAB, vf, since(t));
+        const bool hq = std::getenv("DFLASH2_HEAD_Q4K") != nullptr;   // the pruned head re-quantized to q4_k
+        dr.set_vocab(ids, row, hq);
+        std::printf("pruned drafter head: %zu of %d rows (%s%s), %.2f s\n", ids.size(), VOCAB, vf, hq ? ", q4_k" : "", since(t));
     }
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
@@ -259,8 +260,10 @@ static int spec(int argc, char** argv) {
                     if (sum == 42) std::printf(" ");
                 }
                 if (gap > 0) { const auto tg = clk::now(); while (since(tg) * 1e6 < gap) {} }   // host work between the runs
+                // DFLASH2_ROT: rotate over the 5 layers' copies (weights no longer cache-resident, as in a cycle)
+                const int cr = (ci < 6 && std::getenv("DFLASH2_ROT")) ? c + 6 * (i % 5) : c;
                 const auto t0 = clk::now();
-                npu->run(c, X.data(), 8, Y.data(), 13824);
+                npu->run(cr, X.data(), 8, Y.data(), 13824);
                 ts.push_back(since(t0) * 1e3);
             }
             const double first = ts[0];
@@ -352,6 +355,10 @@ static int spec(int argc, char** argv) {
     t = clk::now();
     while ((int)out.size() < n_new) {
         const int pos = m.position();
+        if (npu && std::getenv("DFLASH2_WARM")) {   // one dummy run first (the NPU idles during the host verify); not timed
+            static std::vector<float> wx((size_t)8 * D, 0.f), wy((size_t)8 * 1024);
+            npu->run(4, wx.data(), 8, wy.data(), 1024);
+        }
         auto t0 = clk::now();
         // context = taps of every position below the anchor
         const int have = dr.context_length();
@@ -421,7 +428,7 @@ static int spec(int argc, char** argv) {
         if (npu->matrices() > 6 * NLAY + 2) {   // the drafter's pruned head (the last matrix)
             const auto v = npu->stats(6 * NLAY + 2);
             static char nm[64];
-            std::snprintf(nm, sizeof nm, "pruned lm_head (%dx2304 bfp16)", v.N);
+            std::snprintf(nm, sizeof nm, "pruned lm_head (%dx2304 %s)", v.N, std::getenv("DFLASH2_HEAD_Q4K") ? "q4_k" : "bfp16");
             rows.push_back({nm, v.dev * 1e3 / nc, v.bytes / 1e6 / nc, (double)v.runs / nc});
         }
         double tot_dev = 0;

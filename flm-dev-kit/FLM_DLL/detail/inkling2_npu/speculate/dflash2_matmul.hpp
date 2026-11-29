@@ -38,9 +38,9 @@ public:
     matrix_stats stats(int id) const;
     void reset_stats();   //!< all counters (per matrix, totals, attention) to zero
     int matrices() const;
-    double seconds_attn() const;
+    double seconds_attn() const;   //!< attn_ctx(): wall seconds
     long long attn_runs() const;
-    double attn_run_bytes() const;   //!< bytes of K / V^T units streamed by one attn_ctx() run   //!< attn_ctx(): wall seconds
+    double attn_run_bytes() const;   //!< bytes streamed per attn_ctx() run (mean since the last reset_stats)
     /// \brief runs, wall seconds in them (all of run()), and the bytes of weights streamed
     double seconds() const;
     double seconds_prep() const;   //!< x conversion + sync

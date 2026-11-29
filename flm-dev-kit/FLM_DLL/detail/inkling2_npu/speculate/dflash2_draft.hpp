@@ -71,8 +71,9 @@ public:
     void set_backend(matmul_backend* mm);
     /// \brief the drafter-only pruned lm_head: draft() scores only the vocabulary ids `ids` (sorted, unique, a multiple of
     ///        32 of them), row(id, dst[D]) giving their rows of the target's lm_head (kept as bfp16ebs8; on the backend
-    ///        when there is one); draft() does not call its lm callback then. Before set_backend(). Empty: the full head
-    void set_vocab(const std::vector<int>& ids, const std::function<void(int id, float* dst)>& row);
+    ///        when there is one); draft() does not call its lm callback then. Before set_backend(). Empty: the full head.
+    ///        q4k: re-quantized to FLM q4_k instead (half the bytes streamed per draft)
+    void set_vocab(const std::vector<int>& ids, const std::function<void(int id, float* dst)>& row, bool q4k = false);
     /// \brief the context is empty again
     void reset();
     /// \brief positions whose K/V are known: [0, context_length())

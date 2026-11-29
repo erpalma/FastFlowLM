@@ -16,6 +16,7 @@
 #include <chrono>
 
 #include "../inkling2_q4nx_file.hpp"
+#include "../../qwen3_5vl_npu/lm_head_q4k.hpp"
 
 namespace dflash2 {
 namespace {
@@ -119,10 +120,13 @@ struct drafter::impl {
     std::vector<std::vector<uint8_t>> kpb;   // bfp16ebs8 copies of the kernel projections [2 per layer][576][D/8][9]
     int fc_id = -1, kv_id = -1;
     std::vector<int> vids;                  // the pruned head's vocabulary ids (empty: the lm callback)
-    std::vector<uint8_t> vblk;              // their lm_head rows, bfp16ebs8 [n][D/8][9]
+    std::vector<uint8_t> vblk;              // their lm_head rows, bfp16ebs8 [n][D/8][9] (or q4_k blocks, vq4k)
+    bool vq4k = false;
     int v_id = -1;
     std::vector<float> hn;      // [8][D]
-    std::vector<float> rope_cos, rope_sin;   // [HD/2] inverse frequencies
+    // rope angles of the last 16 positions seen (slot pos % 16): the 5 layers and all heads share a position's
+    mutable float rope_cs[16][HD];             // [cos HD/2][sin HD/2]
+    mutable int rope_pos[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
     static std::vector<float> f32v(const q4nx_file& f, const std::string& name, size_t n) {
         const auto& t = f.find(name);
@@ -142,11 +146,19 @@ struct drafter::impl {
     }
 
     void rope(float* x, int heads, int pos) const {   // rotate-half, theta 10000, [heads][HD]
+        float* cs = rope_cs[pos & 15];
+        if (rope_pos[pos & 15] != pos) {
+            for (int i = 0; i < HD / 2; i++) {
+                const double ang = (double)pos * std::pow((double)THETA, -2.0 * i / HD);
+                cs[i] = (float)std::cos(ang);
+                cs[HD / 2 + i] = (float)std::sin(ang);
+            }
+            rope_pos[pos & 15] = pos;
+        }
         for (int h = 0; h < heads; h++) {
             float* v = x + (size_t)h * HD;
             for (int i = 0; i < HD / 2; i++) {
-                const double ang = (double)pos * std::pow((double)THETA, -2.0 * i / HD);
-                const float c = (float)std::cos(ang), s = (float)std::sin(ang);
+                const float c = cs[i], s = cs[HD / 2 + i];
                 const float a = v[i], b = v[i + HD / 2];
                 v[i] = a * c - b * s;
                 v[i + HD / 2] = b * c + a * s;
@@ -209,6 +221,36 @@ void drafter::load(const std::string& path) {
     s.filled = s.base = 0;
 }
 
+/// rows [32][ld] (columns c0 .. c0 + 255) -> one FLM q4_k block (4736 B), the fit of qwen3_5vl_lm_head_q4k::q80_to_q4k
+static void rows_to_q4k(const float* x0, size_t ld, uint8_t* dst) {
+    namespace hq = qwen3_5vl_lm_head_q4k;
+    uint8_t* sc = dst;
+    uint8_t* mi = dst + 256;
+    uint8_t* qs = dst + 512;
+    uint16_t* S = reinterpret_cast<uint16_t*>(dst + 4608);
+    uint16_t* M = S + 32;
+    std::memset(qs, 0, 4096);
+    for (int r = 0; r < 32; r++) {
+        const float* x = x0 + (size_t)r * ld;
+        float t[8], u[8];
+        for (int g = 0; g < 8; g++) hq::fit_group(x + g * 32, t[g], u[g]);
+        uint8_t sp[8], mp[8];
+        hq::refit(t, S[r], sp);
+        hq::refit(u, M[r], mp);
+        const float Sf = hq::bf2f(S[r]), Mf = hq::bf2f(M[r]);
+        M[r] = hq::f2bf(-Mf);
+        for (int g = 0; g < 8; g++) {
+            sc[g * 32 + r] = sp[g];
+            mi[g * 32 + r] = mp[g];
+            const float d = Sf * sp[g], dm = Mf * mp[g];
+            for (int c = 32 * g; c < 32 * g + 32; c++) {
+                const int q = d > 0 ? (int)std::clamp(std::nearbyint((x[c] + dm) / d), 0.f, 15.f) : 0;
+                qs[c * 16 + r / 2] |= (uint8_t)(q << ((r & 1) * 4));
+            }
+        }
+    }
+}
+
 /// bf16-valued floats [N][K] -> bfp16ebs8 blocks (exponent byte = the max's biased exponent, 8 int8 mantissas, value = q 2^(e-133))
 static std::vector<uint8_t> to_blocks(const float* w, size_t n) {
     std::vector<uint8_t> o(n / 8 * 9);
@@ -230,10 +272,24 @@ static std::vector<uint8_t> to_blocks(const float* w, size_t n) {
     return o;
 }
 
-void drafter::set_vocab(const std::vector<int>& ids, const std::function<void(int, float*)>& row) {
+void drafter::set_vocab(const std::vector<int>& ids, const std::function<void(int, float*)>& row, bool q4k) {
     impl& s = *p_;
     if (ids.size() % 32) throw std::runtime_error("dflash2: the pruned vocabulary needs a multiple of 32 ids");
     s.vids = ids;
+    s.vq4k = q4k;
+    if (q4k) {   // [row block][column block] q4_k blocks
+        s.vblk.assign(ids.size() / 32 * (D / 256) * 4736, 0);
+#pragma omp parallel
+        {
+            std::vector<float> r((size_t)32 * D);
+#pragma omp for schedule(static)
+            for (size_t rb = 0; rb < ids.size() / 32; rb++) {
+                for (int i = 0; i < 32; i++) row(ids[rb * 32 + i], &r[(size_t)i * D]);
+                for (int cb = 0; cb < D / 256; cb++) rows_to_q4k(&r[256 * cb], D, &s.vblk[(rb * (D / 256) + cb) * 4736]);
+            }
+        }
+        return;
+    }
     s.vblk.assign(ids.size() * (D / 8) * 9, 0);
 #pragma omp parallel
     {
@@ -272,7 +328,7 @@ void drafter::set_backend(matmul_backend* mm) {
     mm->attn_init(NL);
     s.fc_id = mm->add({{s.fc.data, D, s.fc.q4k}}, NTAP * D);
     s.kv_id = mm->add(kv, D);
-    s.v_id = s.vids.empty() ? -1 : mm->add({{s.vblk.data(), (int)s.vids.size()}}, D);
+    s.v_id = s.vids.empty() ? -1 : mm->add({{s.vblk.data(), (int)s.vids.size(), s.vq4k}}, D);
     mm->commit();
 }
 
@@ -496,7 +552,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     const auto t_lm = now();
     if (s.vids.empty()) lm(&s.hn[D], NDRAFT, logits.data());
     else if (s.be && s.v_id >= 0) s.be->run(s.v_id, &s.hn[D], NDRAFT, logits.data(), NV);
-    else mm(bmat{NV, D, s.vblk.data(), false}, &s.hn[D], NDRAFT, logits.data(), NV);
+    else mm(bmat{NV, D, s.vblk.data(), s.vq4k}, &s.hn[D], NDRAFT, logits.data(), NV);
     add(s.ph.lm, t_lm);
     // top 16 of every row (rows in parallel; the minimum is tracked, so a scan step is one compare)
     int cid[NDRAFT][TOPK];
