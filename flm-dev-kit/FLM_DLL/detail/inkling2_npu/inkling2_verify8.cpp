@@ -417,21 +417,24 @@ void inkling2_verify8::add_A(int j) {
     auto curout = [&](size_t at) { return s2job{at, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}; };
     const size_t bb = mix_bb8(A);
     const int tk = tk_at(j);
+    // the ring-only pre-pass task of row r: its ring row into blocks r + 1 .. r + rep (block 8: the state after keep 8)
+    auto pre = [&](int r, int c) {
+        const int rep = std::min(3, NB - r);
+        mtask k;
+        k.col = c;
+        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+        k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
+        if (own_cu(j, r)) k.outs.insert(k.outs.begin(), curout(this->CUV + (size_t)r * D * 4));
+        return k;
+    };
     if (j > 0) {
         std::vector<mtask> T;
-        for (int r = 0; r < 7; r++) {
-            const int rep = std::min(3, NB - r);
-            mtask k;
-            k.col = col(r);
-            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
-            k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
-            if (own_cu(j, r)) k.outs.insert(k.outs.begin(), curout(this->CUV + (size_t)r * D * 4));
-            T.push_back(k);
-        }
+        for (int r = 0; r < 7; r++) T.push_back(pre(r, col(r)));
         run_mix(T);
     }
     for (int w = 0; w < 2; w++) {
         std::vector<mtask> T;
+        if (w && j > 0) T.push_back(pre(7, col(1)));   // row 7's ring row (block 8 only) on the run of row 7 (column 1), on column 2
         for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
             mtask k;
             k.col = col(t);
@@ -621,20 +624,22 @@ void inkling2_verify8::add_F(int j) {
     const mix_cfg Fm = cfg_F8(j, false);
     auto col = [](int r) { return 1 + r % 7; };
     const size_t bb = mix_bb8(Fm);
+    auto pre = [&](int r, int c) {   // as add_A's
+        const int rep = std::min(3, NB - r);
+        mtask k;
+        k.col = c;
+        k.mm = {{mhv(j, 1, 0, r), 128}, {this->OYV + (size_t)r * OYS, (size_t)2 * D * 4}, {this->ZP, pad8(128 + (size_t)2 * D * 4)}};
+        k.outs = {{this->BF[j] + (size_t)(r + 1) * this->BSF[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSF[j] / 4), 768, 1}}};
+        return k;
+    };
     {
         std::vector<mtask> T;
-        for (int r = 0; r < 7; r++) {
-            const int rep = std::min(3, NB - r);
-            mtask k;
-            k.col = col(r);
-            k.mm = {{mhv(j, 1, 0, r), 128}, {this->OYV + (size_t)r * OYS, (size_t)2 * D * 4}, {this->ZP, pad8(128 + (size_t)2 * D * 4)}};
-            k.outs = {{this->BF[j] + (size_t)(r + 1) * this->BSF[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSF[j] / 4), 768, 1}}};
-            T.push_back(k);
-        }
+        for (int r = 0; r < 7; r++) T.push_back(pre(r, col(r)));
         run_mix(T);
     }
     for (int w = 0; w < 2; w++) {
         std::vector<mtask> T;
+        if (w) T.push_back(pre(7, col(1)));
         for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
             mtask k;
             k.col = col(t);
@@ -775,20 +780,22 @@ void inkling2_verify8::add_Z() {
     const mix_cfg Z = cfg_Z8(false);
     auto col = [](int r) { return 1 + r % 7; };
     const size_t bb = mix_bb8(Z);
+    auto pre = [&](int r, int c) {   // as add_A's
+        const int rep = std::min(3, NB - r);
+        mtask k;
+        k.col = c;
+        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk_at(j) * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+        k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
+        return k;
+    };
     {
         std::vector<mtask> T;
-        for (int r = 0; r < 7; r++) {
-            const int rep = std::min(3, NB - r);
-            mtask k;
-            k.col = col(r);
-            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk_at(j) * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
-            k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
-            T.push_back(k);
-        }
+        for (int r = 0; r < 7; r++) T.push_back(pre(r, col(r)));
         run_mix(T);
     }
     for (int w = 0; w < 2; w++) {
         std::vector<mtask> T;
+        if (w) T.push_back(pre(7, col(1)));
         for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
             mtask k;
             k.col = col(t);
