@@ -1,0 +1,126 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file inkling2_verify8.hpp
+/// \brief the batched verifier on the NPU (verify.xclbin, FLM_Xclbin/Inkling2/verify_layer): 8 tokens (the last committed
+///        one and 7 drafted) through the 48 layer applications at once, the weights streamed once per application
+/// \note The same six steps as inkling2_fused (A mix -> projections -> attention -> o proj -> F mix -> router, top 8,
+///       experts), with 8 rows. Batched ops (OP_PROJ8, OP_ROUTER8, OP_TOPK8, OP_EXPERT8) run on aie::mmul<8,8,8> (bfp16);
+///       the glue ops (mixes, attention) take the rows one by one: rows of a mix on glue_dn columns 1-7, a head's rows in
+///       series on its glue_up. The conv rings of the mixes are 9 blocks per site (row k reads block k; a ring-only
+///       pre-pass of row t writes its raw input into the ring of blocks t + 1 .. t + 3), so a row sees its predecessors'
+///       inputs; the rows' K / V records and K / V rings go straight into the attention regions the decode uses.
+///       The io buffer is the verifier's own (rows, per-visit headers, the experts' y); the Q4_K weights stay in
+///       inkling2_prefill's buffers (absolute device addresses), the attention regions are the fused engine's
+///       (inkling2_fused::wt, gl); the dense rows and routers are packed here as bfp16 hi + lo (argument 4).
+#pragma once
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "inkling2_fused.hpp"
+
+#if !defined(FLM_USE_HRX)
+class inkling2_verify8 {
+public:
+    static constexpr int NB = 8;
+    /// \brief step bits of run_app
+    enum { ST_A = 1, ST_PROJ = 2, ST_ATTN = 4, ST_OPROJ = 8, ST_F = 16, ST_MOE = 32, ST_ALL = 63 };
+
+    inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused);
+
+    /// \brief the 8 rows' tokens at positions p .. p + 7 (p: the fused engine's position, its state loaded): h0 per row,
+    ///        headers, the conv blocks of every site from the fused engine's
+    void begin(const int* ids);
+    /// \brief run steps `stages` of application j for all 8 rows; false if the run did not complete
+    bool run_app(int j, int stages);
+    int position() const { return this->p; }
+
+    // ---- io layout (byte offsets), for tests
+    size_t ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
+    size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
+    static constexpr size_t XRS = 73728;                     // per x region: hi (36864 B), zeros
+    static constexpr size_t PYS = (size_t)93 * 96 * 4;       // per row
+    static constexpr size_t OXS = 24576;                     // per o-proj x region
+    static constexpr size_t OYS = (size_t)2 * 24 * 96 * 4;   // per row
+    static constexpr size_t SR = (size_t)4 * 2304 * 4 + 3 * 96 * 4;   // per row: 4 block states, then the top-k units' copy
+    static constexpr size_t CB = inkling2_fused::CB, RES = inkling2_fused::RES;
+    std::vector<size_t> BA, BF;        // per visit: 9 blocks of the A / F mix, BSA[j] / BSF[j] bytes apart
+    std::vector<size_t> BSA, BSF;
+    const uint8_t* io_data() const { return this->io.data(); }
+    uint8_t* io_mut() { return this->io.data(); }
+    void sync_all() { this->io.sync_from_device(); }
+    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0;
+    int n_run = 0;
+    double t_by[64] = {};
+    int n_by[64] = {};
+    size_t mhv(int j, int site, int kind, int t) const { return this->MHV + ((((size_t)j * 2 + site) * 2 + kind) * NB + t) * 128; }
+    size_t ahv(int j, int t, int g) const { return this->AHV + (((size_t)j * NB + t) * 8 + g) * 128; }
+    size_t st(int t) const { return this->STV + (size_t)t * SR; }
+    /// \brief the cur written by application j's A mix of row t (where the F mix reads its residual / the state)
+    size_t a_cur(int j, int t) const;
+    /// \brief the cur of application j's F mix of row t (next A's residual slot, or the final block)
+    size_t f_cur(int j, int t) const;
+
+private:
+    using mix_cfg = inkling2_fused::mix_cfg;
+    struct seg {
+        size_t at;
+        size_t n;
+        bool ey = false;   // the experts' y gather of one row (3 dims)
+    };
+    struct s2job {
+        size_t at;   // byte offset
+        std::vector<uint32_t> sizes, strides;
+    };
+    // the projection plan of one input count: per channel one x, groups g0 .. g0 + ng - 1, the y slots' runs
+    struct pchan {
+        int x = 0, g0 = 0, ng = 0;
+        std::vector<std::pair<int, int>> runs;   // (y slot, groups)
+    };
+    struct dchan {
+        int c, x, slot, row0;   // channel, x index, y slot, first row
+        int u;                  // vw unit (in the layer)
+    };
+    void plan(int nx, std::vector<pchan>& P, std::vector<dchan>& Dn);
+    size_t lwv(int il) const { return (size_t)il * U_LAYER * 4736; }
+    static size_t mix_pb8(const mix_cfg& C);
+    static size_t mix_bb8(const mix_cfg& C);
+    static mix_cfg cfg_A8(int j, bool pre);
+    static mix_cfg cfg_F8(int j, bool pre);
+    void hdr_mix(size_t at, const mix_cfg& C, int t, int rep);
+    void add_A(int j);
+    void add_proj(int j);
+    void add_attn(int j);
+    void add_oproj(int j);
+    void add_F(int j);
+    void add_moe(int j);
+    bool submit(int stages);
+    // mixes on glue_dn columns 1..7 in parallel: S2MM jobs first, then the inputs; then the waits
+    struct mtask {
+        int col;
+        std::vector<seg> mm;
+        std::vector<s2job> outs;
+    };
+    void run_mix(const std::vector<mtask>& T);
+    size_t hdr8(int ncb, int ng) const { return this->PHV + ((size_t)(ncb == 6 ? 6 : 0) + ng - 1) * 128; }
+    static size_t pad8(size_t total) { return (total + 4735) / 4736 * 4736 - total; }
+    void absmm(int col, int r, int bd, uint64_t a, int elem, const std::vector<uint32_t>& sizes, const std::vector<uint32_t>& strides);
+
+    inkling2_fused& F;
+    npu_app_manager* mgr;
+    npu_app app;
+    buffer<uint8_t> io, vw;
+    int p = 0;
+    int R_ROUNDS = 6;
+    // vw per layer (units): router 144 (16 channels x 9), sinks 27, k conv 36, v conv 36, then the top-k header + bias
+    static constexpr int U_ROUT = 0, U_SINK = 144, U_KC = 171, U_VC = 207, U_TH = 243, U_LAYER = 244;
+    std::vector<pchan> pl1, pl3;
+    std::vector<dchan> dn1, dn3;
+    npu_sequence* seq = nullptr;
+    std::chrono::steady_clock::time_point t_build;
+};
+#else
+class inkling2_verify8 {};
+#endif

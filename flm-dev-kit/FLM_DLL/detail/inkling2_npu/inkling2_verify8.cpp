@@ -1,0 +1,548 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file inkling2_verify8.cpp
+/// \brief the batched verifier on the NPU (see inkling2_verify8.hpp). The transfers of each step are the ones
+///        FLM_Xclbin/Inkling2/verify_layer/host/host.cpp checks (proj8, route8, moe8, mixp tests; the attention and
+///        o-proj streams are the decode's): the cores count on exactly these sizes, a mismatch stalls the array.
+
+#include "inkling2_verify8.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <functional>
+#include <thread>
+
+#if !defined(FLM_USE_HRX)
+#include "launch/txn/elf.hpp"
+
+using namespace inkling2_host;
+
+namespace {
+constexpr int UNIT = 4736, X_OFF = 128, YU = 96;
+constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
+constexpr int OP_PROJ8 = 8, OP_NOP = 9, OP_EXPERT8 = 10, OP_ROUTER8 = 11, OP_TOPK8 = 12, OP_ATTN = 17, OP_MIX = 18;
+constexpr int NC = 9, OG = 24, ONC = 12, QS = 29, KPU = 8;
+constexpr size_t GB = (size_t)NC * 3 * UNIT;
+constexpr size_t A_LEN = 4 * UNIT - 128 - 3072, RB = 2 * UNIT, RING = 9 * UNIT, REC0 = 10 * UNIT;
+constexpr size_t LW = (size_t)353 * UNIT;   // inkling2_fused's per-layer stride in its argument 1 (unused: dense rows are ours)
+constexpr size_t PS = (size_t)93 * YU * 4;
+constexpr size_t EY_ROW = (size_t)96 * 12 * YU * 4;   // the experts' y gather of one row (bytes)
+constexpr size_t P3 = (size_t)3 * YU * 4 + EY_ROW;     // pre 3 prefix: top-k units, then the gather
+
+size_t up(size_t x) { return (x + 4095) / 4096 * 4096; }
+float bf2f(u16 v) { uint32_t u = (uint32_t)v << 16; float f; memcpy(&f, &u, 4); return f; }
+u16 f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (u16)(u >> 16); }
+npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
+int slot_of(int g) { return g < 22 ? g : g < 86 ? g + 7 : g - 64; }
+
+// bfp16ebs8: blocks of 8 bf16 (9 B: the largest exponent, 8 int8 mantissas; value q 2^(e - 133))
+void bfp_enc8(uint8_t* out, const uint16_t* v) {
+    int ex[8], mx = 0;
+    for (int i = 0; i < 8; i++) { ex[i] = (v[i] >> 7) & 0xFF; if (ex[i] > mx) mx = ex[i]; }
+    out[0] = (uint8_t)mx;
+    for (int i = 0; i < 8; i++) {
+        int32_t mag = (int32_t)(((uint32_t)v[i] & 0x7Fu) << 16);
+        if (ex[i]) mag |= 0x800000;
+        const int32_t sg = (v[i] & 0x8000u) ? -mag : mag;
+        int sh = 17 + mx - ex[i]; if (sh > 31) sh = 31;
+        int32_t q = sg >> sh;
+        const int32_t rem = sg - (int32_t)((uint32_t)q << sh), half = 1 << (sh - 1);
+        if (rem > half || (rem == half && (q & 1))) q++;
+        if (q > 127) q = 127;
+        out[1 + i] = (uint8_t)(int8_t)q;
+    }
+}
+void bfp_dec8(float* d, const uint8_t* b) {
+    for (int i = 0; i < 8; i++) d[i] = (float)std::ldexp((double)(int8_t)b[1 + i], (int)b[0] - 133);
+}
+// w (n = 8) = hi + lo: hi = bfp(bf16(w)), lo = bfp(bf16(w - hi))
+void bfp_split8(const float* w, uint8_t* hi, uint8_t* lo) {
+    uint16_t b[8];
+    float dh[8];
+    for (int i = 0; i < 8; i++) b[i] = f2bf(w[i]);
+    bfp_enc8(hi, b);
+    bfp_dec8(dh, hi);
+    for (int i = 0; i < 8; i++) b[i] = f2bf(w[i] - dh[i]);
+    bfp_enc8(lo, b);
+}
+
+ert_cmd_state wait_run(xrt::run& run, int ms) {
+    ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
+    try { st = run.wait(std::chrono::milliseconds(ms)); } catch (const std::exception& e) { std::fprintf(stderr, "inkling2 verify8: wait: %s\n", e.what()); }
+    if (st != ERT_CMD_STATE_COMPLETED) {
+        if (FILE* f = getenv("INKLING2_SUSPECT_FILE") ? fopen(getenv("INKLING2_SUSPECT_FILE"), "w") : nullptr) {
+            std::fprintf(f, "inkling2 verify8 run state %d\n", (int)st);
+            fclose(f);
+        }
+        std::fprintf(stderr, "inkling2 verify8: RUN DID NOT COMPLETE (state %d): holding the context 90 s\n", (int)st);
+        std::this_thread::sleep_for(std::chrono::seconds(90));
+        try { st = run.wait(std::chrono::milliseconds(1)); } catch (...) {}
+    }
+    return st;
+}
+}   // namespace
+
+// ---- mix configurations (the fused engine's, for 8 rows: pass 0 only so far)
+
+// main A: layer 0 mixes h0 (pre 0); later ones the previous experts (pre 3, gathered), ffn conv, residual, writing no ring
+// row (the pre-pass did); pre: ring-only pre-pass
+inkling2_verify8::mix_cfg inkling2_verify8::cfg_A8(int j, bool pre) {
+    const auto I = inkling2_fused::info(j);
+    if (pre) return {3, 8, 0, 0, 0, 0};
+    if (j == 0) return {0, 0, 0, 1, 1, 1};
+    return {3, 1 | 2 | 4 | 16, I.S, I.glob ? 3 : 1, 1, 1};
+}
+inkling2_verify8::mix_cfg inkling2_verify8::cfg_F8(int j, bool pre) {
+    const auto I = inkling2_fused::info(j);
+    if (pre) return {2, 8, 0, 0, 0, 0};
+    return {2, (I.starts ? 5 : 7) | 16, I.starts ? I.S + 1 : I.S, 1, 2, 1};
+}
+size_t inkling2_verify8::mix_pb8(const mix_cfg& C) { return C.pre == 3 ? P3 : C.pre == 2 ? (size_t)2 * D * 4 : (size_t)D * 4; }
+size_t inkling2_verify8::mix_bb8(const mix_cfg& C) {
+    const size_t cb = (C.fl & 1) ? CB : 0, rb = (C.fl & 2) ? RES : 0, qb = (size_t)C.nq * (1 + C.nn) * D * 4;
+    const size_t total = X_OFF + (size_t)C.S * D * 4 + mix_pb8(C) + cb + rb + qb;
+    return cb + rb + qb + ((total + UNIT - 1) / UNIT * UNIT - total);
+}
+void inkling2_verify8::hdr_mix(size_t at, const mix_cfg& C, int t, int rep) {
+    int* mh = (int*)(this->io.data() + at);
+    memset(mh, 0, 128);
+    mh[0] = OP_MIX; mh[1] = C.pre; mh[2] = C.fl; mh[3] = this->p + t; mh[4] = C.S; mh[5] = C.nq; mh[6] = C.om; mh[7] = C.nn; mh[8] = t; mh[9] = rep;
+}
+
+// the projection plan of nx inputs: channel -> x, groups, y slot runs
+void inkling2_verify8::plan(int nx, std::vector<pchan>& P, std::vector<dchan>& Dn) {
+    P.assign(16, {});
+    if (nx == 1) {
+        for (int c = 0, g = 0; c < 16; c++) { P[c].x = 0; P[c].g0 = g; P[c].ng = c < 10 ? 6 : 5; g += P[c].ng; }
+    } else {
+        int g = 0;
+        for (int c = 0; c < 16; c++) {
+            P[c].g0 = g;
+            P[c].ng = c == 0 || c == 2 ? 6 : c == 1 || c == 3 ? 5 : c < 15 ? 6 : 2;
+            P[c].x = c < 2 ? 1 : c < 4 ? 2 : 0;
+            g += P[c].ng;
+        }
+    }
+    for (int c = 0; c < 16; c++) {
+        for (int g = P[c].g0; g < P[c].g0 + P[c].ng; g++) {
+            if (!P[c].runs.empty() && P[c].runs.back().first + P[c].runs.back().second == slot_of(g)) P[c].runs.back().second++;
+            else P[c].runs.push_back({slot_of(g), 1});
+        }
+        if (P[c].runs.size() > 2) throw std::runtime_error("inkling2 verify8: projection channel with more than 2 runs");
+    }
+    // dense rows: sinks (24 rows, 3 channels of 8, x0, y slot 26), global: k conv (32 rows, 4 channels, x1, slot 27), v conv (x2, slot 28)
+    Dn.clear();
+    for (int i = 0; i < 3; i++) Dn.push_back({i, 0, 26, 8 * i, U_SINK + 9 * i});
+    if (nx == 3) {
+        for (int i = 0; i < 4; i++) Dn.push_back({3 + i, 1, 27, 8 * i, U_KC + 9 * i});
+        for (int i = 0; i < 4; i++) Dn.push_back({7 + i, 2, 28, 8 * i, U_VC + 9 * i});
+    }
+}
+
+inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused) : F(fused) {
+    this->mgr = npu->register_xclbin(xclbin);
+    this->app = this->mgr->create_app();
+    if (!getenv("INKLING2_AIEBU") || atoi(getenv("INKLING2_AIEBU")) == 0)
+        this->app.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+    plan(1, this->pl1, this->dn1);
+    plan(3, this->pl3, this->dn3);
+    // io layout
+    size_t at = 0;
+    this->PHV = at; at += 16 * 128;
+    this->ZP = at = up(at); at += 16384;
+    this->XR = at = up(at); at += 3 * XRS;
+    this->PYV = at = up(at); at += NB * PYS;
+    this->OXR = at = up(at); at += 2 * OXS;
+    this->OYV = at = up(at); at += NB * OYS;
+    this->STV = at = up(at); at += NB * SR;
+    this->R8H = at = up(at); at += 16 * UNIT;
+    this->X8 = at = up(at); at += 9 * UNIT;
+    this->NOPU = this->X8 + 8 * UNIT;
+    this->RYV = at = up(at); at += 2 * UNIT;
+    this->EYV = at = up(at); at += (size_t)2 * R_ROUNDS * 8 * 12 * 8 * YU * 4;
+    this->DUMP = at = up(at); at += 4096;
+    this->MHV = at = up(at); at += (size_t)inkling2_fused::NAPP * 2 * 2 * NB * 128;
+    this->AHV = at = up(at); at += (size_t)inkling2_fused::NAPP * NB * 8 * 128;
+    this->BA.resize(inkling2_fused::NAPP + 1);
+    this->BF.resize(inkling2_fused::NAPP);
+    this->BSA.resize(inkling2_fused::NAPP + 1);
+    this->BSF.resize(inkling2_fused::NAPP);
+    at = up(at);
+    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+        this->BSA[j] = up(mix_bb8(cfg_A8(j, false)));
+        this->BA[j] = at; at = up(at + 9 * this->BSA[j]);
+        this->BSF[j] = up(mix_bb8(cfg_F8(j, false)));
+        this->BF[j] = at; at = up(at + 9 * this->BSF[j]);
+    }
+    {   // the token's output blocks (the final mix: later)
+        this->BSA[inkling2_fused::NAPP] = up(mix_bb8({3, 1 | 2 | 4 | 16, (NL - 1) / BLOCK + 1, 1, 1, 1}));
+        this->BA[inkling2_fused::NAPP] = at; at = up(at + 9 * this->BSA[inkling2_fused::NAPP]);
+    }
+    this->XB = at;
+    this->io = npu->create_bo_buffer<uint8_t>(at);
+    uint8_t* io_ = this->io.data();
+    memset(io_, 0, at);
+    // PROJ8 headers: ncb 9 with 1..6 groups, ncb 6 with 3
+    for (int ng = 1; ng <= 6; ng++) { int* h = (int*)(io_ + hdr8(9, ng)); h[0] = OP_PROJ8; h[1] = ng; h[2] = 9; h[3] = 1; }
+    { int* h = (int*)(io_ + hdr8(6, 3)); h[0] = OP_PROJ8; h[1] = 3; h[2] = 6; h[3] = 1; }
+    ((int*)(io_ + this->R8H))[0] = OP_ROUTER8;
+    ((int*)(io_ + this->X8))[0] = OP_EXPERT8;
+    ((int*)(io_ + this->NOPU))[0] = OP_NOP;
+    // vw: per layer the router (hi + lo), the dense rows, the top-k header + bias
+    this->vw = npu->create_bo_buffer<uint8_t>((size_t)NL * U_LAYER * UNIT);
+    memset(this->vw.data(), 0, this->vw.size());
+    std::vector<float> row(D);
+    auto pack = [&](uint8_t* base, int nch, int unit0, const std::function<void(int, float*)>& getrow) {
+        // channel c: rows 8c .. 8c + 7; K = 2304 in 9 units of 32 k-tiles
+        std::vector<float> W((size_t)8 * D);
+        for (int c = 0; c < nch; c++) {
+            for (int r = 0; r < 8; r++) getrow(8 * c + r, &W[(size_t)r * D]);
+            for (int kt = 0; kt < D / 8; kt++)
+                for (int r = 0; r < 8; r++) {
+                    uint8_t* hi = base + ((size_t)(unit0 + c * 9 + kt / 32)) * UNIT + (size_t)(kt % 32) * 144 + 9 * r;
+                    bfp_split8(&W[(size_t)r * D + 8 * kt], hi, hi + 72);
+                }
+        }
+    };
+    for (int il = 0; il < NL; il++) {
+        const layer_weights& L = this->F.w.layer[il];
+        uint8_t* b = this->vw.data() + lwv(il);
+        pack(b, 16, U_ROUT, [&](int r, float* d) { memcpy(d, L.router + (size_t)r * D, (size_t)D * 4); });
+        pack(b, 3, U_SINK, [&](int r, float* d) { for (int c = 0; c < D; c++) d[c] = bf2f(L.sink_proj[(size_t)r * D + c]); });
+        if (is_global(il)) {
+            pack(b, 4, U_KC, [&](int r, float* d) { for (int c = 0; c < D; c++) d[c] = bf2f(L.k_conv_proj[(size_t)r * D + c]); });
+            pack(b, 4, U_VC, [&](int r, float* d) { for (int c = 0; c < D; c++) d[c] = bf2f(L.v_conv_proj[(size_t)r * D + c]); });
+        }
+        int* th = (int*)(b + (size_t)U_TH * UNIT);
+        th[0] = OP_TOPK8; th[1] = NB;
+        memcpy(b + (size_t)U_TH * UNIT + X_OFF, L.expert_bias, 4 * NE);
+    }
+    this->vw.sync_to_device();
+}
+
+size_t inkling2_verify8::a_cur(int j, int t) const {
+    const auto I = inkling2_fused::info(j);
+    return I.starts ? st(t) + (size_t)I.S * D * 4 : this->BF[j] + (size_t)t * this->BSF[j] + CB;
+}
+size_t inkling2_verify8::f_cur(int j, int t) const { return this->BA[j + 1] + (size_t)t * this->BSA[j + 1] + CB; }
+
+void inkling2_verify8::begin(const int* ids) {
+    const int p0 = this->p = this->F.pos;
+    uint8_t* io_ = this->io.data();
+    const uint8_t* fio = this->F.io.data();
+    for (int t = 0; t < NB; t++) {
+        // h0 = rmsnorm(embed[id]) * embed_norm
+        float* h0 = (float*)(io_ + st(t));
+        double ss = 0;
+        for (int c = 0; c < D; c++) { h0[c] = bf2f(this->F.w.embed[(size_t)ids[t] * D + c]); ss += (double)h0[c] * h0[c]; }
+        const float inv = (float)(1.0 / std::sqrt(ss / D + EPS));
+        for (int c = 0; c < D; c++) h0[c] = h0[c] * inv * this->F.w.embed_norm[c];
+    }
+    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+        const auto I = inkling2_fused::info(j);
+        const mix_cfg A = cfg_A8(j, false), Ap = cfg_A8(j, true), Fm = cfg_F8(j, false), Fp = cfg_F8(j, true);
+        for (int t = 0; t < NB; t++) {
+            hdr_mix(mhv(j, 0, 1, t), A, t, 0);
+            hdr_mix(mhv(j, 1, 1, t), Fm, t, 0);
+            const int rep = std::min(3, NB - t);
+            hdr_mix(mhv(j, 0, 0, t), Ap, t, rep);
+            hdr_mix(mhv(j, 1, 0, t), Fp, t, rep);
+            const int pp = p0 + t;
+            const float tau = I.glob ? (float)(1.0 + LOG_SCALE_ALPHA * std::log(std::max(1.0, (pp + 1) / (double)LOG_SCALE_FLOOR))) : 1.0f;
+            for (int g = 0; g < NKV; g++) {
+                int* h = (int*)(io_ + ahv(j, t, g));
+                memset(h, 0, 128);
+                h[0] = OP_ATTN; h[1] = pp; h[2] = I.glob; memcpy(h + 3, &tau, 4); h[4] = I.glob ? pp : std::min(pp, SWA); h[5] = !I.glob; h[6] = g;
+            }
+        }
+        // the committed blocks into blocks 0 .. 8 (conv taps, ring rows, residual / queries)
+        const mix_cfg Ac = j > 0 ? inkling2_fused::cfg_A(j) : A, Fc = inkling2_fused::cfg_F(j);
+        const size_t na = inkling2_fused::mix_bb(Ac) - 0, nf = inkling2_fused::mix_bb(Fc);
+        (void)I;
+        const size_t ca = ((Ac.fl & 1) ? CB : 0) + ((Ac.fl & 2) ? RES : 0) + (size_t)Ac.nq * (1 + Ac.nn) * D * 4;
+        const size_t cf = ((Fc.fl & 1) ? CB : 0) + ((Fc.fl & 2) ? RES : 0) + (size_t)Fc.nq * (1 + Fc.nn) * D * 4;
+        (void)na; (void)nf;
+        for (int t = 0; t < 9; t++) {
+            memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], ca);
+            memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
+        }
+    }
+    this->io.sync_to_device();
+}
+
+// ---- command emission
+
+void inkling2_verify8::absmm(int col, int r, int bd, uint64_t a, int elem, const std::vector<uint32_t>& sizes, const std::vector<uint32_t>& strides) {
+    npu_sequence* s = this->seq;
+    s->npu_dma_memcpy_nd(elem, 0, MM2S, IT[col], npu_bd_id(bd), chn(r), {0, 0, 0, 0}, sizes, strides, -1, 0, false, normal_cache, 15, false);
+    const uint32_t bda = 0x1D000u + (uint32_t)bd * 0x20u;
+    s->rtp_write(IT[col], bda + 4, (uint32_t)a);
+    s->npu_maskwrite(IT[col], bda + 8, (uint32_t)(a >> 32) & 0xFFFFu, 0xFFFFu);
+    s->rtp_write(IT[col], r ? 0x1D21Cu : 0x1D214u, (uint32_t)bd);
+}
+
+// mixes on glue_dn columns (one task per column): S2MM jobs (ids 4, 5, ...), the inputs (ids 0 ..), then the waits
+void inkling2_verify8::run_mix(const std::vector<mtask>& T) {
+    npu_sequence* s = this->seq;
+    const npu_it_channel ch = it_channel_1;
+    for (const auto& k : T) {
+        int id = 5;
+        for (const auto& o : k.outs) {
+            s->npu_dma_memcpy_nd(4, 0, S2MM, IT[k.col], npu_bd_id(id++), ch, {0, 0, 0, (uint32_t)(o.at / 4)}, o.sizes, o.strides);
+        }
+        int b = 0;
+        for (const auto& m : k.mm) {
+            if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {1, 96, 12, 96}, {0, 9216, 768, 1});
+            else s->npu_dma_memcpy_nd(1, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)m.at}, {1, 1, 1, (uint32_t)m.n}, {0, 0, 0, 1});
+        }
+    }
+    for (const auto& k : T)
+        for (size_t i = 0; i < k.outs.size(); i++) s->npu_dma_wait(IT[k.col], S2MM, ch);
+}
+
+
+void inkling2_verify8::add_A(int j) {
+    const auto I = inkling2_fused::info(j);
+    const int p0 = this->p;
+    const mix_cfg A = cfg_A8(j, false);
+    auto col = [](int r) { return 1 + r % 7; };
+    const int nx = A.nq;
+    auto xout = [&](int t) { return s2job{this->XR + (size_t)t * 128, {1, (uint32_t)nx, 36, 32}, {0, (uint32_t)(XRS / 4), 256, 1}}; };
+    auto curout = [&](size_t at) { return s2job{at, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}; };
+    const size_t bb = mix_bb8(A);
+    if (j > 0) {
+        std::vector<mtask> T;
+        for (int r = 0; r < 7; r++) {
+            const int rep = std::min(3, NB - r);
+            mtask k;
+            k.col = col(r);
+            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)A.S * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+            k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
+    for (int w = 0; w < 2; w++) {
+        std::vector<mtask> T;
+        for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
+            mtask k;
+            k.col = col(t);
+            const size_t blk = this->BA[j] + (size_t)t * this->BSA[j];
+            if (j == 0) {
+                k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)D * 4}, {blk, bb}};
+                k.outs = {xout(t)};
+            } else {
+                k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)A.S * D * 4 + 3 * YU * 4}, {this->EYV + (size_t)t * 384, 0, true}, {blk, bb}};
+                k.outs = {curout(a_cur(j, t)), xout(t)};
+            }
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
+    (void)I;
+}
+
+void inkling2_verify8::add_proj(int j) {
+    const auto I = inkling2_fused::info(j);
+    const auto& P = I.three ? this->pl3 : this->pl1;
+    const auto& Dn = I.three ? this->dn3 : this->dn1;
+    const inkling2_fused::layer_src& Ls = this->F.src[I.il];
+    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
+    npu_sequence* s = this->seq;
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8, base = r ? 8 : 0;
+        for (size_t i = 0; i < P[c].runs.size(); i++)
+            s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id((i ? 12 : 4) + r), chn(r), {0, 0, 0, (uint32_t)((this->PYV + (size_t)P[c].runs[i].first * YU * 4) / 4)},
+                                 {1, (uint32_t)P[c].runs[i].second, 8, 96}, {0, 96, (uint32_t)(PYS / 4), 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base), chn(r), {0, 0, 0, (uint32_t)hdr8(9, P[c].ng)}, {1, 1, 1, 128}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->XR + (size_t)P[c].x * XRS)}, {1, 1, 1, 36864}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 896}, {0, 0, 0, 1});
+        absmm(col, r, base + 3, wa + (size_t)P[c].g0 * GB, 1, {1, 1, 1, (uint32_t)(P[c].ng * GB)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < 16; c++)
+        for (size_t i = 0; i < P[c].runs.size(); i++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    // the dense rows: ROUTER8 with x hi and zeros
+    for (const auto& d : Dn) {
+        const int col = d.c % 8, r = d.c / 8, base = r ? 8 : 0;
+        s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((this->PYV + ((size_t)d.slot * YU + d.row0) * 4) / 4)}, {1, 8, 8, 1}, {0, 1, (uint32_t)(PYS / 4), 1});
+        s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(12 + r), chn(r), {0, 0, 0, (uint32_t)(this->DUMP / 4)}, {1, 1, 1, 32}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base), chn(r), {0, 0, 0, (uint32_t)this->R8H}, {1, 1, 1, 128}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->XR + (size_t)d.x * XRS)}, {1, 1, 1, (uint32_t)XRS}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 1920}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 4, MM2S, IT[col], npu_bd_id(base + 3), chn(r), {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)d.u * UNIT)}, {1, 1, 1, (uint32_t)(9 * UNIT)}, {0, 0, 0, 1});
+    }
+    for (const auto& d : Dn)
+        for (int i = 0; i < 2; i++) s->npu_dma_wait(IT[d.c % 8], S2MM, chn(d.c / 8));
+    (void)Ls;
+}
+
+void inkling2_verify8::add_attn(int j) {
+    const auto I = inkling2_fused::info(j);
+    npu_sequence* s = this->seq;
+    int arg;
+    size_t W0, rs;
+    this->F.region(I.slot, arg, W0, rs);
+    for (int t = 0; t < NB; t++) {
+        const int pp = this->p + t;
+        const int nk = I.glob ? pp : std::min(pp, SWA), rec = I.glob ? pp : pp % SWA;
+        const size_t PYt = this->PYV + (size_t)t * PYS, Q0 = PYt + (size_t)QS * YU * 4;
+        for (int g = 0; g < NKV; g++) {
+            const size_t rsg = W0 + g * rs, ru = rsg + REC0 + (size_t)(rec / KPU) * UNIT;
+            const size_t o_at = this->OXR + (size_t)(g / 4) * OXS + ((size_t)(g % 4) * 6 * 256 + (size_t)t * 32) * 4;
+            s->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(4), it_channel_0, {0, 0, 0, (uint32_t)((rsg + RING + (pp & 3) * 1024) / 4)}, {1, 1, 1, 256}, {0, 0, 0, 1});
+            s->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(5), it_channel_0, {0, 0, 0, (uint32_t)((ru + (rec % KPU) * 16) / 4)}, {1, 1, 16, 4}, {0, 0, 32, 1});
+            s->npu_dma_memcpy_nd(4, arg, S2MM, IT[g], npu_bd_id(7), it_channel_0, {0, 0, 0, (uint32_t)((ru + 2048 + (rec % KPU) * 256) / 4)}, {1, 1, 1, 64}, {0, 0, 0, 1});
+            s->npu_dma_memcpy_nd(4, 0, S2MM, IT[g], npu_bd_id(6), it_channel_0, {0, 0, 0, (uint32_t)(o_at / 4)}, {1, 1, 6, 32}, {0, 0, 256, 1});
+            s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(0), it_channel_0, {0, 0, 0, (uint32_t)ahv(j, t, g)}, {1, 1, 1, 128}, {0, 0, 0, 1});
+            s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(1), it_channel_0, {0, 0, 0, (uint32_t)(Q0 + g * 1536)}, {1, 1, 2, 1536}, {0, 0, QD * 4, 1});
+            s->npu_dma_memcpy_nd(1, 0, MM2S, IT[g], npu_bd_id(2), it_channel_0, {0, 0, 0, (uint32_t)PYt}, {1, 1, 1, (uint32_t)A_LEN}, {0, 0, 0, 1});
+            s->npu_dma_memcpy_nd(1, arg, MM2S, IT[g], npu_bd_id(3), it_channel_0, {0, 0, 0, (uint32_t)rsg}, {1, 1, 1, (uint32_t)(REC0 + (size_t)(nk + KPU - 1) / KPU * UNIT)}, {0, 0, 0, 1});
+        }
+        for (int g = 0; g < NKV; g++)
+            for (int i = 0; i < 4; i++) s->npu_dma_wait(IT[g], S2MM, it_channel_0);
+    }
+}
+
+void inkling2_verify8::add_oproj(int j) {
+    const auto I = inkling2_fused::info(j);
+    const inkling2_fused::layer_src& Ls = this->F.src[I.il];
+    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
+    npu_sequence* s = this->seq;
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8, hu = c / 8, jj = c % 8, base = r ? 8 : 0;
+        s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((this->OYV + (size_t)(hu * OG + 3 * jj) * YU * 4) / 4)}, {1, 3, 8, 96}, {0, 96, (uint32_t)(OYS / 4), 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base), chn(r), {0, 0, 0, (uint32_t)hdr8(6, 3)}, {1, 1, 1, 128}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 1), chn(r), {0, 0, 0, (uint32_t)(this->OXR + (size_t)hu * OXS)}, {1, 1, 1, (uint32_t)OXS}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(base + 2), chn(r), {0, 0, 0, (uint32_t)this->ZP}, {1, 1, 1, 3712}, {0, 0, 0, 1});
+        absmm(col, r, base + 3, wa + Ls.o + (size_t)(3 * jj * ONC + 6 * hu) * 3 * UNIT, 4, {1, 3, 333, 64}, {0, (uint32_t)(ONC * 3 * UNIT / 4), 64, 1});
+    }
+    for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+}
+
+void inkling2_verify8::add_F(int j) {
+    const auto I = inkling2_fused::info(j);
+    const int p0 = this->p;
+    const mix_cfg Fm = cfg_F8(j, false);
+    auto col = [](int r) { return 1 + r % 7; };
+    const size_t bb = mix_bb8(Fm);
+    {
+        std::vector<mtask> T;
+        for (int r = 0; r < 7; r++) {
+            const int rep = std::min(3, NB - r);
+            mtask k;
+            k.col = col(r);
+            k.mm = {{mhv(j, 1, 0, r), 128}, {this->OYV + (size_t)r * OYS, (size_t)2 * D * 4}, {this->ZP, pad8(128 + (size_t)2 * D * 4)}};
+            k.outs = {{this->BF[j] + (size_t)(r + 1) * this->BSF[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSF[j] / 4), 768, 1}}};
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
+    for (int w = 0; w < 2; w++) {
+        std::vector<mtask> T;
+        for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
+            mtask k;
+            k.col = col(t);
+            k.mm = {{mhv(j, 1, 1, t), 128}, {st(t), (size_t)Fm.S * D * 4}, {this->OYV + (size_t)t * OYS, (size_t)2 * D * 4}, {this->BF[j] + (size_t)t * this->BSF[j], bb}};
+            auto o1 = [&](size_t at) { return s2job{at + (size_t)t * 128, {1, 1, 36, 32}, {0, 0, 256, 1}}; };
+            k.outs = {{f_cur(j, t), {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, o1(this->R8H + X_OFF), o1(this->R8H + X_OFF + 36864), o1(this->X8 + X_OFF)};
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
+    (void)I;
+}
+
+void inkling2_verify8::add_moe(int j) {
+    const auto I = inkling2_fused::info(j);
+    const inkling2_fused::layer_src& Ls = this->F.src[I.il];
+    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
+    const uint64_t gu_a = wa + Ls.gate_up, dn_a = wa + Ls.down, io_a = this->io.bo().address() + 0x80000000ull;
+    const npu_tiles HUB = get_tile(5, 0);
+    npu_sequence* s = this->seq;
+    const size_t RH = (size_t)16 * UNIT;
+    // router: 16 channels x 8 rows (hi + lo)
+    for (int c = 0; c < 16; c++) {
+        const int col = c % 8, r = c / 8;
+        s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((this->RYV + (size_t)c * YU * 4) / 4)}, {1, 1, 1, (uint32_t)YU}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)this->R8H}, {1, 1, 1, (uint32_t)RH}, {0, 0, 0, 1});
+        s->npu_dma_memcpy_nd(1, 4, MM2S, IT[col], npu_bd_id(2 * r + 1), chn(r), {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)(U_ROUT + 9 * c) * UNIT)}, {1, 1, 1, (uint32_t)(9 * UNIT)}, {0, 0, 0, 1});
+    }
+    for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    // routing: the hub in mode 2, top 8 on column 0 channel 1; its copies land after each row's block states
+    const int Sn = j + 1 < inkling2_fused::NAPP ? cfg_A8(j + 1, false).S : 0;
+    s->npu_maskwrite(HUB, 0x32038, 1, 1);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 15, 2);
+    s->rtp_write(HUB, HUB_START_LOCK, 1);
+    s->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(5), it_channel_1, {0, 0, 0, (uint32_t)((this->STV + (size_t)Sn * D * 4) / 4)}, {1, 1, NB, 288}, {0, 0, (uint32_t)(SR / 4), 1});
+    s->npu_dma_memcpy_nd(1, 4, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)U_TH * UNIT)}, {1, 1, 1, 640}, {0, 0, 0, 1});
+    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(3), it_channel_1, {0, 0, 0, (uint32_t)this->RYV}, {1, 1, 1, (uint32_t)(2 * UNIT - 640)}, {0, 0, 0, 1});
+    s->npu_dma_wait(IT[0], S2MM, it_channel_1);
+    // the experts: rounds of 8 union slots (16 channels = 8 experts x 2 halves), the hub drives header + weights
+    for (int col = 0; col < 8; col++)
+        for (int b = 10; b < 16; b++)
+            s->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(b), chn(b & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
+    s->npu_maskwrite(HUB, 0x32038, 1, 1);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 11, (uint32_t)gu_a);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 12, (uint32_t)(gu_a >> 32));
+    s->rtp_write(HUB, HUB_ARGS + 4 * 13, (uint32_t)dn_a);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 14, (uint32_t)(dn_a >> 32));
+    s->rtp_write(HUB, HUB_ARGS + 4 * 15, 3);
+    const uint64_t x8 = io_a + this->X8;
+    s->rtp_write(HUB, HUB_ARGS + 4 * 16, (uint32_t)x8);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 17, (uint32_t)(x8 >> 32));
+    s->rtp_write(HUB, HUB_ARGS + 4 * 19, (uint32_t)(8 * UNIT));
+    for (int rho = 0; rho < this->R_ROUNDS; rho++) {
+        s->rtp_write(HUB, HUB_ARGS + 4 * 18, (uint32_t)rho);
+        s->rtp_write(HUB, HUB_START_LOCK, 1);
+        for (int c = 0; c < 16; c++) {
+            const int col = c % 8, r = c / 8, e = c % 8, half = c / 8;
+            s->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((this->EYV + ((size_t)(half * 8 * this->R_ROUNDS + 8 * rho + e) * 96) * YU * 4) / 4)}, {1, 1, 1, (uint32_t)(96 * YU)}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+    }
+}
+
+bool inkling2_verify8::submit(int stages) {
+    const auto t0 = this->t_build;
+    this->seq->cmds2seq();
+    const auto t1 = std::chrono::steady_clock::now();
+    xrt::run run = this->app.create_run(this->io, this->F.wt, this->F.gl[0], this->F.gl[1], this->vw);
+    this->t_create += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    run.start();
+    const ert_cmd_state st = wait_run(run, 8000);
+    if (st != ERT_CMD_STATE_COMPLETED) return false;
+    const auto t2 = std::chrono::steady_clock::now();
+    this->io.sync_from_device();
+    const auto t3 = std::chrono::steady_clock::now();
+    this->t_seq += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    this->t_run += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    this->t_sync += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    this->n_run++;
+    this->t_by[stages & 63] += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    this->n_by[stages & 63]++;
+    return true;
+}
+
+bool inkling2_verify8::run_app(int j, int stages) {
+    this->seq = this->app.seq();
+    this->seq->clear_cmds();
+    this->t_build = std::chrono::steady_clock::now();
+    if (stages & ST_A) add_A(j);
+    if (stages & ST_PROJ) add_proj(j);
+    if (stages & ST_ATTN) add_attn(j);
+    if (stages & ST_OPROJ) add_oproj(j);
+    if (stages & ST_F) add_F(j);
+    if (stages & ST_MOE) add_moe(j);
+    return submit(stages);
+}
+
+#endif   // !FLM_USE_HRX

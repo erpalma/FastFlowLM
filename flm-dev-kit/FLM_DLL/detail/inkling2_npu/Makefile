@@ -123,6 +123,12 @@ fprobe: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
+# tools/inkling2_v8_probe.cpp: the NPU batched verifier (inkling2_verify8) against the host decode trace, row by row
+v8probe: all
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2v8probe tools/inkling2_v8_probe.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
 # tools/inkling2_lmh8_window.cpp: the 8-token lm_head as a guest of the verify overlay (warm switches), synthetic weights
 lmh8win: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2lmh8win tools/inkling2_lmh8_window.cpp \
@@ -147,7 +153,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories harness probe fprobe lmprobe vprobe
+.PHONY: all clean directories harness probe fprobe v8probe lmprobe vprobe
 
 else
 
