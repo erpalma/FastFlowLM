@@ -20,6 +20,7 @@
 #include <vector>
 
 #if !defined(FLM_USE_HRX)
+#include "inkling2_pool.hpp"
 #include "launch/txn/elf.hpp"
 
 using namespace inkling2_host;
@@ -322,8 +323,8 @@ void inkling2_verify8::begin(const int* ids) {
             this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, ca, this->F.BA[j]);
             this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, cf, this->F.BF[j]);
         }
-#pragma omp parallel for schedule(dynamic)
-    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+    inkling2_pool::for_dynamic(inkling2_fused::NAPP, [&](int64_t jj) {
+        const int j = (int)jj;
         size_t ca, cf;
         blk_bytes(j, ca, cf);
         for (int t = 0; t < 9; t++) {
@@ -331,7 +332,7 @@ void inkling2_verify8::begin(const int* ids) {
             memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
         }
         if (sel) sync_range(this->BA[j], this->BF[j] + 9 * this->BSF[j] - this->BA[j]);
-    }
+    });
     this->t_bcopy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
     {
         const int j = inkling2_fused::NAPP;
@@ -904,15 +905,14 @@ void inkling2_verify8::host_attn_ctrl(int j) {
         }
         control_norm_rows(jb, 3, NB);
         const float* y0 = ys.data();
-#pragma omp parallel for schedule(static) collapse(2)
-        for (int t = 0; t < NB; t++)
-            for (int k = 0; k < 3; k++) {
-                const float* y = y0 + ((size_t)k * NB + t) * D;
-                for (int i = 0; i < 36; i++) {
-                    u16* d = (u16*)(io_ + this->XR + (size_t)k * XRS + (size_t)i * 1024 + (size_t)t * 128);
-                    for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
-                }
+        inkling2_pool::for_static(NB * 3, [&](int64_t q) {
+            const int t = (int)(q / 3), k = (int)(q % 3);
+            const float* y = y0 + ((size_t)k * NB + t) * D;
+            for (int i = 0; i < 36; i++) {
+                u16* d = (u16*)(io_ + this->XR + (size_t)k * XRS + (size_t)i * 1024 + (size_t)t * 128);
+                for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
             }
+        });
     } else {
 #pragma omp parallel for schedule(static) collapse(2)
     for (int t = 0; t < NB; t++)
@@ -950,8 +950,8 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
         control_norm_rows(&jb, 1, NB);
     }
     float* const y0 = ys.data();
-#pragma omp parallel for schedule(static)
-    for (int t = 0; t < NB; t++) {
+    inkling2_pool::for_static(NB, [&](int64_t tt) {
+        const int t = (int)tt;
         float* y = y0 + (size_t)t * D;
         if (rows) control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
         if (this->hroute || this->hrcheck) memcpy(this->hs.xr.data() + (size_t)t * D, y, (size_t)D * 4);
@@ -965,7 +965,7 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
                 l[c] = f2bf(v - bf2f(h[c]));
             }
         }
-    }
+    });
     sync_range(this->R8H + X_OFF, 2 * 36864);
     sync_range(this->X8 + X_OFF, 36864);
 }
@@ -1055,8 +1055,7 @@ void inkling2_verify8::host_route(int j) {
     static thread_local float lg[NB * NE];
     const float* X = H.xr.data();
     float* lgp = lg;
-#pragma omp parallel for schedule(static)
-    for (int e = 0; e < NE; e++) {
+    inkling2_pool::for_static(NE, [&](int64_t e) {
         const float* w = L.router + (size_t)e * D;
         for (int t = 0; t < NB; t++) {
             const float* x = X + (size_t)t * D;
@@ -1064,7 +1063,7 @@ void inkling2_verify8::host_route(int j) {
             for (int c = 0; c < D; c++) a += w[c] * x[c];
             lgp[t * NE + e] = a;
         }
-    }
+    });
     H.nt = 0;
     int ovf = 0;
     for (int t = 0; t < NB; t++) {

@@ -231,6 +231,23 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
         for (int t = 0; t < VERIFY_ROWS; t++) std::memcpy(this->taps.row(p0 + t), tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
         this->taps.end(p0 + VERIFY_ROWS);
     }
+    // a foreign CPU load or a tight power limit lowers the NPU clocks under the verify (measured: a one-thread memory stream
+    // costs the verify +25% and the A runs +24%). The A runs carry no attention and no host share, so their time depends on
+    // neither the context nor the routing: their running mean against the calibrated quiet time (Strix Halo, Performance
+    // mode; INKLING2_V8_A_REF overrides, ms) is the signal. The first verify (cold) is not counted.
+    if (const int na = this->v8->n_by[inkling2_verify8::ST_A] - nb0[inkling2_verify8::ST_A]) {
+        static const double a_ref = std::getenv("INKLING2_V8_A_REF") ? std::atof(std::getenv("INKLING2_V8_A_REF")) : 0.50;
+        const double a = (this->v8->t_by[inkling2_verify8::ST_A] - tb0[inkling2_verify8::ST_A]) / na;
+        if (this->a_seen++ == 1) this->a_mean = a;
+        else if (this->a_seen > 1) this->a_mean += (a - this->a_mean) / 8;
+        if (!this->a_warned && this->a_seen > 8 && a_ref > 0 && this->a_mean > 1.2 * a_ref) {
+            header_print_r("FLM", "inkling2: the NPU verify runs " << (int)std::lround(100 * (this->a_mean / a_ref - 1))
+                                  << "% slower than calibrated: other CPU load or the power limit is lowering the NPU clock, "
+                                     "speculative decoding slows down accordingly");
+            this->a_warned = true;
+        } else if (this->a_warned && this->a_mean < 1.1 * a_ref)
+            this->a_warned = false;
+    }
     if (tm) {
         const auto T5 = now();
         std::fprintf(stderr, "v8 time: begin %.1f (copy %.1f, sync %.1f) apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f (commit %.1f, y decode %.1f inside) taps %.1f total %.1f ms\n",

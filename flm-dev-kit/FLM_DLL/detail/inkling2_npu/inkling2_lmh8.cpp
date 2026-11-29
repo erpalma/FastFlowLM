@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "inkling2_launch.hpp"
+#include "inkling2_pool.hpp"
 
 namespace {
 using namespace inkling2_host;
@@ -136,8 +137,7 @@ void inkling2_lmh8::start(const uint16_t* x, int T, size_t ld) {
     s.t0 = std::chrono::steady_clock::now();
     s.T = T;
     std::memset(s.xb.data(), 0, s.xb.size());
-#pragma omp parallel for schedule(static)
-    for (int kt = 0; kt < D / 8; kt++)
+    inkling2_pool::for_static(D / 8, [&](int64_t kt) {
         for (int t = 0; t < T; t++) {
             uint16_t b[8];
             float dh[8];
@@ -147,6 +147,7 @@ void inkling2_lmh8::start(const uint16_t* x, int T, size_t ld) {
             for (int i = 0; i < 8; i++) b[i] = f2bf(bf2f(xs[i]) - dh[i]);
             bfp_enc8(s.xb.data() + XT + (size_t)kt * 72 + t * 9, b);
         }
+    });
     s.xb.sync_to_device();
     const auto t1 = std::chrono::steady_clock::now();
     t_x += std::chrono::duration<double>(t1 - s.t0).count();
@@ -174,12 +175,12 @@ void inkling2_lmh8::finish(float* logits, size_t ld) {
     const uint16_t* y = s.y.data();
     const int T = s.T;
     const float* cap = s.cap.data();
-#pragma omp parallel for schedule(static)
-    for (int row = 0; row < VOCAB; row++) {
+    inkling2_pool::for_static(VOCAB, [&](int64_t rw) {
+        const int row = (int)rw;
         const int r = row / M_PER_ROUND, col = (row % M_PER_ROUND) / 128, core = (row % 128) / 32, rt = (row % 32) / 8, ri = row % 8;
         const uint16_t* yp = y + (size_t)r * 8192 + col * 1024 + core * 256 + rt * 64 + ri;
         for (int t = 0; t < T; t++) logits[(size_t)t * ld + row] = cap[yp[t * 8]];
-    }
+    });
     t_dec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
     n++;
 }

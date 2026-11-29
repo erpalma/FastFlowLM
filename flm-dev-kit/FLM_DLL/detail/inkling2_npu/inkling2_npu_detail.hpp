@@ -110,6 +110,10 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_lmh8> lmh8;
     bool v8_tried = false;
     bool v8_active = false;           // the last verify ran on the NPU: rollback() commits `keep` rows there
+    // the slow-verify warning: running mean of the verify's A-run time against the calibrated quiet time (see verify())
+    double a_mean = 0;
+    int a_seen = 0;
+    bool a_warned = false;
 
     std::unique_ptr<hybrid_engine_state> legacy_checkpoint;
     compute_thread compute;   // runs model.run(); see compute_thread
