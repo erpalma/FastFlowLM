@@ -679,13 +679,14 @@ bool inkling2_verify8::run_seg(int j, int stages) {
             memcpy(&this->kvraw[((size_t)j * NB + t) * KVRAW], this->io.data() + this->PYV + (size_t)t * PYS, KVRAW * 4);
         }
     }
-    if (j < inkling2_fused::NAPP && (stages & ST_F)) {
-        const int ti = j == 4 ? 0 : j == 22 ? 1 : j == 40 ? 2 : -1;
+    if (j < inkling2_fused::NAPP && (stages & ST_A)) {
+        // the taps: the residual stream a visit reads (the A mix's cur, where the visit's experts of the previous one are in)
+        const int ti = j == 5 ? 0 : j == 23 ? 1 : j == 41 ? 2 : -1;
         if (ti >= 0) {
             if (this->tapc.empty()) this->tapc.assign((size_t)3 * NB * D, 0.0f);
             for (int t = 0; t < NB; t++) {
-                this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)D * 4, f_cur(j, t));
-                memcpy(&this->tapc[((size_t)ti * NB + t) * D], this->io.data() + f_cur(j, t), (size_t)D * 4);
+                this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)D * 4, a_cur(j, t));
+                memcpy(&this->tapc[((size_t)ti * NB + t) * D], this->io.data() + a_cur(j, t), (size_t)D * 4);
             }
         }
     }

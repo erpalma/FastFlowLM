@@ -184,7 +184,14 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     }
     const int p0 = this->fused->position();
     bool ok = true;
+    const bool tm = std::getenv("INKLING2_V8_TIME") != nullptr;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto T0 = now();
+    const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
+    const int n0 = this->v8->n_run;
     this->v8->begin(ids);
+    const auto T1 = now();
     for (int j = 0; ok && j < inkling2_fused::NAPP; j++) ok = this->v8->run_app(j, inkling2_verify8::ST_ALL);
     ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
     if (!ok) {
@@ -199,17 +206,26 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
         this->dev_ids.clear();
         return false;
     }
+    const auto T2 = now();
     this->lmh8->start((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, D);
     this->lmh8->finish(logits, VOCAB_PAD);
+    const auto T3 = now();
     for (int t = 0; t < VERIFY_ROWS; t++)
         for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
     this->v8->commit(VERIFY_ROWS);
+    const auto T4 = now();
     if (this->taps.on()) {
         std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);
         this->v8->tap_rows(VERIFY_ROWS, tp.data(), (size_t)NTAP * D);
         this->taps.begin(p0);
         for (int t = 0; t < VERIFY_ROWS; t++) std::memcpy(this->taps.row(p0 + t), tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
         this->taps.end(p0 + VERIFY_ROWS);
+    }
+    if (tm) {
+        const auto T5 = now();
+        std::fprintf(stderr, "v8 time: begin %.1f apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, %d runs) lmh8 %.1f commit %.1f taps %.1f total %.1f ms\n",
+                     ms(T0, T1), ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0,
+                     this->v8->n_run - n0, ms(T2, T3), ms(T3, T4), ms(T4, T5), ms(T0, T5));
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
     this->verify_base = p0;
