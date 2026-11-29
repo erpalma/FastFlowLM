@@ -254,6 +254,7 @@ size_t inkling2_verify8::a_cur(int j, int t) const {
 size_t inkling2_verify8::f_cur(int j, int t) const { return this->BA[j + 1] + (size_t)t * this->BSA[j + 1] + CB; }
 
 void inkling2_verify8::begin(const int* ids) {
+    this->pend.valid = false;
     const int p0 = this->p = this->F.pos;
     uint8_t* io_ = this->io.data();
     const uint8_t* fio = this->F.io.data();
@@ -594,26 +595,40 @@ void inkling2_verify8::add_moe(int j) {
     }
 }
 
-bool inkling2_verify8::submit(int stages) {
-    const auto t0 = this->t_build;
-    this->seq->cmds2seq();
+bool inkling2_verify8::submit(prep_t& pr, int stages) {
     const auto t1 = std::chrono::steady_clock::now();
-    xrt::run run = this->app.create_run(this->io, this->F.wt, this->F.gl[0], this->F.gl[1], this->vw);
-    this->t_create += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    run.start();
-    const ert_cmd_state st = wait_run(run, 8000);
+    pr.run.start();
+    if (this->chain) {
+        int nj, ns;
+        if (next_seg(pr.j, pr.stages, nj, ns)) this->pend = prepare(nj, ns);   // overlaps the run
+    }
+    const ert_cmd_state st = wait_run(pr.run, 8000);
     if (st != ERT_CMD_STATE_COMPLETED) return false;
     const auto t2 = std::chrono::steady_clock::now();
     if (this->sync_full) this->io.sync_from_device();
     else
         for (const auto& w : this->want) this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, w.second, w.first);
     const auto t3 = std::chrono::steady_clock::now();
-    this->t_seq += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    this->t_seq += pr.tseq;
+    this->t_create += pr.tcreate;
     this->t_run += std::chrono::duration<double, std::milli>(t2 - t1).count();
     this->t_sync += std::chrono::duration<double, std::milli>(t3 - t2).count();
     this->n_run++;
     this->t_by[stages & 127] += std::chrono::duration<double, std::milli>(t2 - t1).count();
     this->n_by[stages & 127]++;
+    return true;
+}
+
+// the run run_app issues after run_seg(j, stages) in a full verify
+bool inkling2_verify8::next_seg(int j, int stages, int& nj, int& ns) const {
+    constexpr int NA = inkling2_fused::NAPP, MID = ST_PROJ | ST_ATTN | ST_OPROJ | ST_F;
+    if (j >= NA) return false;
+    if (inkling2_fused::info(j).pass > 0) {
+        if (stages == ST_A) { nj = j; ns = MID; return true; }
+        if (stages == MID) { nj = j; ns = ST_MOE; return true; }
+    }
+    nj = j + 1;
+    ns = nj >= NA ? ST_Z : inkling2_fused::info(nj).pass == 0 ? ST_ALL : ST_A;
     return true;
 }
 
@@ -649,21 +664,24 @@ void inkling2_verify8::add_Z() {
     }
 }
 
-bool inkling2_verify8::run_seg(int j, int stages) {
+inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
     this->seq = this->app.seq();
     this->seq->clear_cmds();
-    this->t_build = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
+    prep_t pr;
+    pr.j = j;
+    pr.stages = stages;
     // what the host reads after the run: a loop pass's controller inputs (A: the mixes' raw outputs, the messages after the
     // completion; F: the FFN mix's), the final x
-    this->want.clear();
+    std::vector<std::pair<size_t, size_t>>& want = pr.want;
     if (j < inkling2_fused::NAPP && inkling2_fused::info(j).pass > 0) {
         if (stages & ST_A) {
-            this->want.push_back({this->XCV, (size_t)NB * XCS});
-            if (is_c(j)) this->want.push_back({this->MSGV, (size_t)NB * MSGS});
+            want.push_back({this->XCV, (size_t)NB * XCS});
+            if (is_c(j)) want.push_back({this->MSGV, (size_t)NB * MSGS});
         }
-        if (stages & ST_F) this->want.push_back({this->XFV, (size_t)NB * XFS});
+        if (stages & ST_F) want.push_back({this->XFV, (size_t)NB * XFS});
     }
-    if (stages & ST_Z) this->want.push_back({this->XZV, (size_t)NB * D * 2});
+    if (stages & ST_Z) want.push_back({this->XZV, (size_t)NB * D * 2});
     if (stages & ST_A) add_A(j);
     if (stages & ST_PROJ) add_proj(j);
     if (stages & ST_ATTN) add_attn(j);
@@ -671,7 +689,22 @@ bool inkling2_verify8::run_seg(int j, int stages) {
     if (stages & ST_F) add_F(j);
     if (stages & ST_MOE) add_moe(j);
     if (stages & ST_Z) add_Z();
-    if (!submit(stages)) return false;
+    this->seq->cmds2seq();
+    const auto t1 = std::chrono::steady_clock::now();
+    pr.run = this->app.create_run(this->io, this->F.wt, this->F.gl[0], this->F.gl[1], this->vw);
+    pr.tseq = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    pr.tcreate = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    pr.valid = true;
+    return pr;
+}
+
+bool inkling2_verify8::run_seg(int j, int stages) {
+    prep_t pr = (this->pend.valid && this->pend.j == j && this->pend.stages == stages) ? std::move(this->pend) : prepare(j, stages);
+    this->pend.valid = false;
+    this->want = pr.want;
+    if (!submit(pr, stages)) { this->pend.valid = false; return false; }
+    const auto tp0 = std::chrono::steady_clock::now();
+    struct post_t { double& t; std::chrono::steady_clock::time_point t0; ~post_t() { t += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } post_guard{this->t_post, tp0};
     if (j < inkling2_fused::NAPP && this->track && (stages & ST_PROJ)) {
         // the rows' raw k / v (the K / V rings of a rolled-back row are rebuilt from them)
         if (this->kvraw.empty()) this->kvraw.assign((size_t)inkling2_fused::NAPP * NB * KVRAW, 0.0f);
@@ -700,9 +733,10 @@ void inkling2_verify8::host_attn_ctrl(int j) {
     const auto I = inkling2_fused::info(j);
     const layer_weights& L = this->F.w.layer[I.il];
     uint8_t* io_ = this->io.data();
-    float y[D];
+#pragma omp parallel for schedule(static) collapse(2)
     for (int t = 0; t < NB; t++)
         for (int k = 0; k < 3; k++) {
+            float y[D];
             const float* xk = (const float*)(io_ + xc(t) + (I.glob ? (size_t)k * CQ : 0));
             const float* ms = (const float*)(io_ + msg(t, I.il, k));
             control_norm(xk, ms, L.ctrl[k], I.glob ? L.qkv_norm[k] : L.attn_norm, y);
@@ -719,8 +753,9 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
     const auto I = inkling2_fused::info(j);
     const layer_weights& L = this->F.w.layer[I.il];
     uint8_t* io_ = this->io.data();
-    float y[D];
+#pragma omp parallel for schedule(static)
     for (int t = 0; t < NB; t++) {
+        float y[D];
         control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
         for (int i = 0; i < 36; i++) {
             u16* h = (u16*)(io_ + this->R8H + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
@@ -742,12 +777,18 @@ bool inkling2_verify8::run_app(int j, int stages) {
     // loop passes: host controllers between the mixes and the steps that read their outputs
     if (stages & ST_A) {
         if (!run_seg(j, ST_A)) return false;
+        const auto tc = std::chrono::steady_clock::now();
         host_attn_ctrl(j);
+        this->t_ctrl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
     const int mid = stages & (ST_PROJ | ST_ATTN | ST_OPROJ | ST_F);
     if (mid) {
         if (!run_seg(j, mid)) return false;
-        if (stages & ST_F) host_ffn_ctrl(j);
+        if (stages & ST_F) {
+            const auto tc = std::chrono::steady_clock::now();
+            host_ffn_ctrl(j);
+            this->t_ctrl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+        }
     }
     return !(stages & ST_MOE) || run_seg(j, ST_MOE);
 }

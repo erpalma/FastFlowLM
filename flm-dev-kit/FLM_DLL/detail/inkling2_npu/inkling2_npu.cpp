@@ -190,10 +190,13 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     const auto T0 = now();
     const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
     const int n0 = this->v8->n_run;
+    const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post;
     this->v8->begin(ids);
+    this->v8->chain = true;
     const auto T1 = now();
     for (int j = 0; ok && j < inkling2_fused::NAPP; j++) ok = this->v8->run_app(j, inkling2_verify8::ST_ALL);
     ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
+    this->v8->chain = false;
     if (!ok) {
         // the device is suspect: the host replays the device's tokens; verify and decode continue on the host
         header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
@@ -223,8 +226,8 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     }
     if (tm) {
         const auto T5 = now();
-        std::fprintf(stderr, "v8 time: begin %.1f apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, %d runs) lmh8 %.1f commit %.1f taps %.1f total %.1f ms\n",
-                     ms(T0, T1), ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0,
+        std::fprintf(stderr, "v8 time: begin %.1f apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f commit %.1f taps %.1f total %.1f ms\n",
+                     ms(T0, T1), ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
                      this->v8->n_run - n0, ms(T2, T3), ms(T3, T4), ms(T4, T5), ms(T0, T5));
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);

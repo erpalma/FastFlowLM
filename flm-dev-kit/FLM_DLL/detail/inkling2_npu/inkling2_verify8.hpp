@@ -75,12 +75,14 @@ public:
     /// \brief keep what commit() needs to undo rejected rows (snapshots of the K / V rings and window records, the rows' raw
     ///        k / v)
     bool track = true;
+    /// \brief run_app calls come as the full verify (visits 0 .. NAPP - 1 with ST_ALL, then ST_Z): the next run is built and created while the current one executes
+    bool chain = false;
     /// \brief the fused engine's io blocks on the host are current (set by commit; the owner clears it when the engine decodes)
     bool mirror_ok = false;
     /// \brief true: every run brings the whole io back (tests); false: only the ranges the host reads (`want`)
     bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
-    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0;
+    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0;
     int n_run = 0;
     double t_by[128] = {};
     int n_by[128] = {};
@@ -133,7 +135,17 @@ private:
     void add_F(int j);
     void add_moe(int j);
     void add_Z();
-    bool submit(int stages);
+    struct prep_t {
+        xrt::run run;
+        std::vector<std::pair<size_t, size_t>> want;
+        double tseq = 0, tcreate = 0;
+        int j = -1, stages = 0;
+        bool valid = false;
+    };
+    prep_t prepare(int j, int stages);
+    bool next_seg(int j, int stages, int& nj, int& ns) const;
+    bool submit(prep_t& pr, int stages);
+    prep_t pend;
     // mixes on glue_dn columns 1..7 in parallel: S2MM jobs first, then the inputs; then the waits
     struct mtask {
         int col;
