@@ -720,8 +720,8 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
     this->t_run += std::chrono::duration<double, std::milli>(t2 - t1).count();
     this->t_sync += std::chrono::duration<double, std::milli>(t3 - t2).count();
     this->n_run++;
-    this->t_by[stages & 127] += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    this->n_by[stages & 127]++;
+    this->t_by[stages & 511] += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    this->n_by[stages & 511]++;
     return true;
 }
 

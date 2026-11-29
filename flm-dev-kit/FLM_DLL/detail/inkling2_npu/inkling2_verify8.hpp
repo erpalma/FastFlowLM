@@ -99,8 +99,8 @@ public:
     double hck_max = 0, hck_ref = 0;
     int hk_sum = 0, hn_sum = 0, hnu_sum = 0, hvisits = 0;
     int n_run = 0;
-    double t_by[128] = {};
-    int n_by[128] = {};
+    double t_by[512] = {};   // per run kind, keyed by the stage mask
+    int n_by[512] = {};
     size_t mhv(int j, int site, int kind, int t) const { return this->MHV + ((((size_t)j * 2 + site) * 2 + kind) * NB + t) * 128; }
     size_t ahv(int j, int t, int g) const { return this->AHV + (((size_t)j * NB + t) * 8 + g) * 128; }
     size_t st(int t) const { return this->STV + (size_t)t * SR; }

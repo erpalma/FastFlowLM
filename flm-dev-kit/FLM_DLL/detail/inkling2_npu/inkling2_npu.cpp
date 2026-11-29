@@ -193,6 +193,8 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post;
     const double h0 = this->v8->t_host, m0 = this->v8->t_merge, rt0 = this->v8->t_route;
     const int ho0 = this->v8->hovf, hk0 = this->v8->hk_sum, hn0 = this->v8->hn_sum, hu0 = this->v8->hnu_sum, hv0 = this->v8->hvisits;
+    std::vector<double> tb0(this->v8->t_by, this->v8->t_by + 512);
+    std::vector<int> nb0(this->v8->n_by, this->v8->n_by + 512);
     this->v8->begin(ids);
     this->v8->chain = true;
     const auto T1 = now();
@@ -235,6 +237,21 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
             std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f%s\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
                          (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv,
                          this->v8->hcheck ? (" check rms(npu - host) / rms(host) " + std::to_string(std::sqrt(this->v8->hck_max / (this->v8->hck_ref + 1e-30)))).c_str() : "");
+        // per run kind (stage mask): runs x ms per run (start .. completion), and the share of the run time
+        static const char* const SN[] = {"A", "PROJ", "ATTN", "OPROJ", "F", "MOE", "Z", "EXP", "HR"};
+        std::string by;
+        double tot = 0;
+        for (int b = 0; b < 512; b++) tot += this->v8->t_by[b] - tb0[b];
+        for (int b = 0; b < 512; b++)
+            if (const int n = this->v8->n_by[b] - nb0[b]) {
+                std::string nm;
+                for (int k = 0; k < 9; k++)
+                    if (b >> k & 1) nm += (nm.empty() ? "" : "|") + std::string(SN[k]);
+                char t[96];
+                std::snprintf(t, sizeof t, " [%s: %d x %.3f = %.1f%%]", nm.c_str(), n, (this->v8->t_by[b] - tb0[b]) / n, 100 * (this->v8->t_by[b] - tb0[b]) / (tot + 1e-30));
+                by += t;
+            }
+        std::fprintf(stderr, "v8 runs:%s\n", by.c_str());
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
     this->verify_base = p0;
