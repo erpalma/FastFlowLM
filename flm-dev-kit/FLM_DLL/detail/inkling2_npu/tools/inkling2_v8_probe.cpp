@@ -42,7 +42,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: %s model.q4nx prompt.ids mm_rtm2_glu.xclbin decode.xclbin verify.xclbin first_app last_app stages\n", argv[0]);
         return 2;
     }
-    const int a0 = atoi(argv[6]), a1 = atoi(argv[7]), stages = atoi(argv[8]);
+    const int a0 = atoi(argv[6]), a1 = atoi(argv[7]), stages = atoi(argv[8]) & 63;
+    const bool dz = atoi(argv[8]) & 64;
     std::vector<int> ids;
     {
         std::ifstream f(argv[2]);
@@ -153,7 +154,22 @@ int main(int argc, char** argv) {
         printf(" | %.1f ms\n", ms);
         fflush(stdout);
     }
-    for (int b = 0; b < 64; b++)
+    if (a1 + 1 == inkling2_fused::NAPP && dz) {
+        if (!V.run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z)) { printf("Z RUN FAILED\n"); return 3; }
+        const uint8_t* io = V.io_data();
+        double worst = 0;
+        for (int t = 0; t < 8; t++) {
+            const auto* r = ref(t, NSLOT, "final");
+            if (!r) continue;
+            double e = 0, s = 0;
+            const uint16_t* x = (const uint16_t*)(io + V.XZV + (size_t)t * D * 2);
+            for (int i = 0; i < D; i++) { const double d = (double)bf(x[i]) - (*r)[i]; e += d * d; s += (double)(*r)[i] * (*r)[i]; }
+            printf("[%d:%.1e]", t, std::sqrt(e / s));
+            worst = std::max(worst, std::sqrt(e / s));
+        }
+        printf(" final %.2e\n", worst);
+    }
+    for (int b = 0; b < 128; b++)
         if (V.n_by[b]) printf("  steps %3d: %3d runs, %.3f ms/run\n", b, V.n_by[b], V.t_by[b] / V.n_by[b]);
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

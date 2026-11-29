@@ -176,8 +176,9 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     this->RYV = at = up(at); at += 2 * UNIT;
     this->EYV = at = up(at); at += (size_t)2 * R_ROUNDS * 8 * 12 * 8 * YU * 4;
     this->DUMP = at = up(at); at += 4096;
-    this->MHV = at = up(at); at += (size_t)inkling2_fused::NAPP * 2 * 2 * NB * 128;
+    this->MHV = at = up(at); at += (size_t)(inkling2_fused::NAPP + 1) * 2 * 2 * NB * 128;
     this->AHV = at = up(at); at += (size_t)inkling2_fused::NAPP * NB * 8 * 128;
+    this->XZV = at = up(at); at += NB * (size_t)D * 2;
     this->XCV = at = up(at); at += NB * XCS;
     this->XFV = at = up(at); at += NB * XFS;
     this->BANKV = at = up(at); at += NB * (size_t)D * 4;
@@ -292,6 +293,16 @@ void inkling2_verify8::begin(const int* ids) {
             memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], ca);
             memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
         }
+    }
+    {
+        const int j = inkling2_fused::NAPP;
+        for (int t = 0; t < NB; t++) {
+            hdr_mix(mhv(j, 0, 1, t), cfg_Z8(false), t, 0);
+            hdr_mix(mhv(j, 0, 0, t), cfg_Z8(true), t, std::min(3, NB - t));
+        }
+        const mix_cfg Zc = inkling2_fused::cfg_Z();
+        const size_t cz = CB + RES + (size_t)Zc.nq * (1 + Zc.nn) * D * 4;
+        for (int t = 0; t < 9; t++) memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], cz);
     }
     for (int k = 0; k < NPASS - 1; k++) {
         const int jc = CORE0 + (k + 1) * (CORE1 - CORE0);
@@ -589,9 +600,41 @@ bool inkling2_verify8::submit(int stages) {
     this->t_run += std::chrono::duration<double, std::milli>(t2 - t1).count();
     this->t_sync += std::chrono::duration<double, std::milli>(t3 - t2).count();
     this->n_run++;
-    this->t_by[stages & 63] += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    this->n_by[stages & 63]++;
+    this->t_by[stages & 127] += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    this->n_by[stages & 127]++;
     return true;
+}
+
+// the token's output: the last experts, ffn conv, residual; the final query and norm -> bf16 x per row (XZV)
+void inkling2_verify8::add_Z() {
+    const int j = inkling2_fused::NAPP;
+    const int p0 = this->p;
+    const mix_cfg Z = cfg_Z8(false);
+    auto col = [](int r) { return 1 + r % 7; };
+    const size_t bb = mix_bb8(Z);
+    {
+        std::vector<mtask> T;
+        for (int r = 0; r < 7; r++) {
+            const int rep = std::min(3, NB - r);
+            mtask k;
+            k.col = col(r);
+            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk_at(j) * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+            k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
+    for (int w = 0; w < 2; w++) {
+        std::vector<mtask> T;
+        for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
+            mtask k;
+            k.col = col(t);
+            k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)Z.S * D * 4 + 3 * YU * 4}, {this->EYV + (size_t)t * 384, 0, true}, {this->BA[j] + (size_t)t * this->BSA[j], bb}};
+            k.outs = {{this->BANKV + (size_t)t * D * 4, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, {this->XZV + (size_t)t * D * 2, {1, 1, 1, (uint32_t)(12 * YU)}, {0, 0, 0, 1}}};
+            T.push_back(k);
+        }
+        run_mix(T);
+    }
 }
 
 bool inkling2_verify8::run_seg(int j, int stages) {
@@ -604,6 +647,7 @@ bool inkling2_verify8::run_seg(int j, int stages) {
     if (stages & ST_OPROJ) add_oproj(j);
     if (stages & ST_F) add_F(j);
     if (stages & ST_MOE) add_moe(j);
+    if (stages & ST_Z) add_Z();
     return submit(stages);
 }
 
@@ -651,7 +695,7 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
 }
 
 bool inkling2_verify8::run_app(int j, int stages) {
-    if (inkling2_fused::info(j).pass == 0) return run_seg(j, stages);
+    if (j >= inkling2_fused::NAPP || inkling2_fused::info(j).pass == 0) return run_seg(j, stages);
     // loop passes: host controllers between the mixes and the steps that read their outputs
     if (stages & ST_A) {
         if (!run_seg(j, ST_A)) return false;

@@ -26,7 +26,7 @@ class inkling2_verify8 {
 public:
     static constexpr int NB = 8;
     /// \brief step bits of run_app
-    enum { ST_A = 1, ST_PROJ = 2, ST_ATTN = 4, ST_OPROJ = 8, ST_F = 16, ST_MOE = 32, ST_ALL = 63 };
+    enum { ST_A = 1, ST_PROJ = 2, ST_ATTN = 4, ST_OPROJ = 8, ST_F = 16, ST_MOE = 32, ST_ALL = 63, ST_Z = 64 };
 
     inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused);
 
@@ -42,7 +42,7 @@ public:
     size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
     // loop passes: per row the A mix's raw outputs (3 x CQ), the F mix's (CQ), the pass output (BANK), the 48 messages
     // of 12 layers x 4; the messages' / completion's headers; the first attention mix's block and the messages' queries
-    size_t XCV = 0, XFV = 0, BANKV = 0, MSGV = 0, MXV = 0, BM = 0;
+    size_t XZV = 0, XCV = 0, XFV = 0, BANKV = 0, MSGV = 0, MXV = 0, BM = 0;
     size_t BP[inkling2_host::NPASS - 1] = {};
     static constexpr size_t CQ = inkling2_fused::CQ;
     static constexpr size_t XCS = 3 * CQ, XFS = CQ, MSGS = (size_t)48 * CQ;
@@ -67,8 +67,8 @@ public:
     void sync_all() { this->io.sync_from_device(); }
     double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0;
     int n_run = 0;
-    double t_by[64] = {};
-    int n_by[64] = {};
+    double t_by[128] = {};
+    int n_by[128] = {};
     size_t mhv(int j, int site, int kind, int t) const { return this->MHV + ((((size_t)j * 2 + site) * 2 + kind) * NB + t) * 128; }
     size_t ahv(int j, int t, int g) const { return this->AHV + (((size_t)j * NB + t) * 8 + g) * 128; }
     size_t st(int t) const { return this->STV + (size_t)t * SR; }
@@ -103,6 +103,7 @@ private:
     static size_t mix_bb8(const mix_cfg& C);
     static mix_cfg cfg_A8(int j, bool pre);
     static mix_cfg cfg_F8(int j, bool pre);
+    static mix_cfg cfg_Z8(bool pre) { return pre ? mix_cfg{3, 8, 0, 0, 0, 0} : mix_cfg{3, 1 | 2 | 4 | 16, (inkling2_host::NL - 1) / inkling2_host::BLOCK + 1, 1, 1, 1}; }
     static mix_cfg cfg_M8() { return {0, 0, 1, 4 * (inkling2_host::CORE1 - inkling2_host::CORE0), 3, 0}; }
     static mix_cfg cfg_P8(int j) { return {0, 0, 1, inkling2_fused::info(j).glob ? 3 : 1, 3, 0}; }
     bool run_seg(int j, int stages);
@@ -116,6 +117,7 @@ private:
     void add_oproj(int j);
     void add_F(int j);
     void add_moe(int j);
+    void add_Z();
     bool submit(int stages);
     // mixes on glue_dn columns 1..7 in parallel: S2MM jobs first, then the inputs; then the waits
     struct mtask {
