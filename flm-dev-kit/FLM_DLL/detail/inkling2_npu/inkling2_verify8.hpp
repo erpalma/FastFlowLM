@@ -85,16 +85,22 @@ public:
     bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
     double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0, t_host = 0, t_merge = 0, t_bcopy = 0, t_bsync = 0;
-    /// \brief the host's share of each visit's experts (INKLING2_V8_HOST = c, default 16 (A/B: hc 8 .. 24, 16 fastest), 0: none):
+    /// \brief the host's share of each visit's experts (INKLING2_V8_HOST = c, default 16, 0: none; INKLING2_V8_HOST_R = hr,
+    ///        default 2; A/B with exact k rounds: hr 2 beats hr 3 / 6 by 4-13 ms per verify (a third NPU round costs more than
+    ///        the host's 8 more experts), c 8 / 12 / 16 at hr 2 within noise, c 20 / 24 slower; c 12 puts more experts on the
+    ///        NPU for small unions: KLD vs the host 2.9x, so c stays 16):
     ///        with c > 0 and the hub routing a visit's MoE step is two runs (router + routing, then the expert rounds); the NPU takes union slots [0, 8 k), k = min(hr, ceil((nu - c) / 8)),
     ///        the host the rest on `hthreads` threads while the rounds run, its y written into the slots after them
-    int hc = 16, hr = 6, hthreads = 0;   // hthreads 0: the process's OpenMP team
+    int hc = 16, hr = 2, hthreads = 0;   // hthreads 0: the process's OpenMP team
     bool hcheck = false;     // INKLING2_V8_HOST_CHECK: the host also computes the NPU's slots and compares (test)
     /// \brief the host routes (INKLING2_V8_HROUTE, default on): router (fp32) + top 8 + union on the host from the FFN input,
     ///        the tables streamed to the hub-adjacent core; a visit's MoE step is one run (the tables' copies + the expert
     ///        rounds, ST_HR) after the F step, with no router channels or hub routing on the NPU
     bool hroute = true;
     bool hrcheck = false;    // INKLING2_V8_HRCHECK (test, NPU routing): the host routing beside it, compared per visit
+    /// \brief INKLING2_V8_HRK (default on, host routing + host share): a visit's ST_HR run streams exactly the k rounds the
+    ///        routing needs (no NOP rounds up to hr); the runs are built once per (visit, k) and started again on later verifies
+    bool hrk = true;
     int hovf = 0;            // visits whose union had more than 8 R_ROUNDS experts (dropped as on the NPU)
     double t_route = 0;
     double hck_max = 0, hck_ref = 0;
@@ -180,6 +186,8 @@ private:
     bool next_seg(int j, int stages, int& nj, int& ns) const;
     bool submit(prep_t& pr, int stages);
     prep_t pend;
+    std::vector<prep_t> hr_runs;   // hrk: the ST_HR runs per (visit j, k): [j * (hr + 1) + k]
+    int hr_k = -1;                 // prepare(): the expert rounds of the ST_HR run being built (-1: hr)
 
 public:
     double mb_by[8] = {};   // MB the cores' weight / state streams read, per stage (A, PROJ, ATTN, OPROJ, F, MOE router only), summed over the builds

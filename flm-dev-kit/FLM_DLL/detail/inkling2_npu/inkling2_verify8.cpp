@@ -210,6 +210,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     this->hcheck = getenv("INKLING2_V8_HOST_CHECK") != nullptr;
     if (const char* e = getenv("INKLING2_V8_HROUTE")) this->hroute = atoi(e) != 0;
     this->hrcheck = !this->hroute && getenv("INKLING2_V8_HRCHECK") != nullptr;
+    if (const char* e = getenv("INKLING2_V8_HRK")) this->hrk = atoi(e) != 0;
     // io layout
     size_t at = 0;
     this->PHV = at; at += 16 * 128;
@@ -728,7 +729,8 @@ void inkling2_verify8::add_experts(int j) {
     const uint64_t gu_a = wa + Ls.gate_up, dn_a = wa + Ls.down, io_a = this->io.bo().address() + 0x80000000ull;
     const npu_tiles HUB = get_tile(5, 0);
     npu_sequence* s = this->seq;
-    const int R = this->hc > 0 ? this->hr : this->R_ROUNDS;
+    const int R = this->hc > 0 ? (this->hr_k >= 0 ? this->hr_k : this->hr) : this->R_ROUNDS;
+    if (R == 0) return;   // the host takes the whole union
     // the experts: rounds of 8 union slots (16 channels = 8 experts x 2 halves), the hub drives header + weights
     for (int col = 0; col < 8; col++)
         for (int b = 10; b < 16; b++)
@@ -779,7 +781,7 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
             pp->prewake(t1 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(this->ema_run[stages & 511])) - pw.lead, pw.hold);
     if (this->chain) {
         int nj, ns;
-        if (next_seg(pr.j, pr.stages, nj, ns)) this->pend = prepare(nj, ns);   // overlaps the run
+        if (next_seg(pr.j, pr.stages, nj, ns) && !(ns == ST_HR && this->hrk && this->hc > 0)) this->pend = prepare(nj, ns);   // overlaps the run (an exact-k HR run: once its routing is known)
     }
     if (stages == ST_EXP || stages == ST_HR) host_experts();   // the host's share of the experts while the rounds run
     const ert_cmd_state st = wait_run(pr.run, 8000);
@@ -903,6 +905,21 @@ inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
 }
 
 bool inkling2_verify8::run_seg(int j, int stages) {
+    if (stages == ST_HR && this->hrk && this->hc > 0) {
+        // the visit's expert rounds for its k (built on the first use, then started again)
+        const size_t at = (size_t)j * (this->hr + 1) + this->hs.k;
+        if (this->hr_runs.size() <= at) this->hr_runs.resize((size_t)inkling2_fused::NAPP * (this->hr + 1));
+        prep_t& pr = this->hr_runs[at];
+        if (!pr.valid) {
+            this->hr_k = this->hs.k;
+            pr = prepare(j, ST_HR);
+            this->hr_k = -1;
+        }
+        this->want = pr.want;
+        const bool ok = submit(pr, stages);
+        pr.tseq = pr.tcreate = 0;   // counted once
+        return ok;
+    }
     prep_t pr = (this->pend.valid && this->pend.j == j && this->pend.stages == stages) ? std::move(this->pend) : prepare(j, stages);
     this->pend.valid = false;
     this->want = pr.want;
@@ -1218,7 +1235,8 @@ void inkling2_verify8::host_experts() {
     this->t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// after the rounds: the host's y into its slots (the NPU's NOP rounds wrote zeros there), layout as the S2MM of a channel:
+// after the rounds: the host's y into its slots (hrk: the NPU ran only its k rounds, the rest hold older finite y, weight 0
+// in the mix; else the NOP rounds wrote zeros there), layout as the S2MM of a channel:
 // (half, slot) -> [group 12][row 8][96]
 void inkling2_verify8::host_merge() {
     const auto t0 = std::chrono::steady_clock::now();
