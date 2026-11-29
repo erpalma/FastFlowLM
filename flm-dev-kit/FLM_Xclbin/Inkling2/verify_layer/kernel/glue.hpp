@@ -55,6 +55,7 @@ constexpr int DM = 2304, M_T = 5 * DM, M_SC = M_T + 768;   // states + cur, a 76
 constexpr int X_RB = 16;                          // rel bias per half: 8 zero rows (distances >= 1024), then the 1024 rows (bf16 x 8)
 constexpr int X_QB = X_RB + 2 * HSZ;              // q as bf16 [NR][3][hi, lo][128], then as bfp16 tiles (qk4) 576 | q.k [NR][32] 128
 constexpr int X_QK = X_QB + 576;
+constexpr int X_BW = X_QK + 128;                  // the rel-bias window of a ring-wrapping unit, bf16 [2][8][8] (q's bf16 rows, dead after qk4's tiles)
 constexpr int X_RR = X_QB + NR * 384;             // r as bf16 [NR][3][hi, lo][32] (16 used)
 constexpr int X_GF = X_RR + NR * 96;              // sigmoid(gate) as bf16 [NR][384]
 constexpr int X_ST = X_GF + NR * 192;             // per row: P V [3][128] | max [8][4] | sum [8][4]; before: raw k v rows, k taps, scratch
@@ -433,9 +434,9 @@ __attribute__((noinline)) uint32_t bias_lanes(float* a, int P, int u, int s0, in
     bt = rt + 8 * (8 + (rm < -8 ? -8 : rm));
     bs = 2 * HSZ;
     // the ring wraps in this unit: the records from a0 on are the oldest, their distances start at 1024 + u; the window
-    // gathered into the k records' place (dead by now)
+    // gathered into X_BW (not X_KE: the rows' k records are written out with the ring)
     if (ring && a0 < KPU) {
-        bf16* w = (bf16*)(a + X_KE);
+        bf16* w = (bf16*)(a + X_BW);
         for (int c = 0; c < 2; c++)
             for (int k = 0; k < KPU; k++)
                 aie::store_v(w + 64 * c + 8 * k, aie::load_v<8>(rt + 2 * HSZ * c + 8 * (8 + (k < a0 ? rm + k : k - a0 - 1 - u))));
