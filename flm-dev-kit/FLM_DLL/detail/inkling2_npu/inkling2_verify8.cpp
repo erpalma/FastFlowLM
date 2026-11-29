@@ -97,12 +97,20 @@ inkling2_verify8::mix_cfg inkling2_verify8::cfg_A8(int j, bool pre) {
     const auto I = inkling2_fused::info(j);
     if (pre) return {3, 8, 0, 0, 0, 0};
     if (j == 0) return {0, 0, 0, 1, 1, 1};
+    if (I.pass > 0) {
+        if (I.il == CORE0) return {3, 1 | 2 | 4 | 16, 0, 0, 0, 0};   // the pass's completion
+        return {3, 1 | 2 | 4 | 16, I.S, I.glob ? 3 : 1, 3, 0};
+    }
     return {3, 1 | 2 | 4 | 16, I.S, I.glob ? 3 : 1, 1, 1};
+}
+int inkling2_verify8::tk_at(int j) {
+    if (j >= inkling2_fused::NAPP || is_c(j)) return 4;
+    return inkling2_fused::info(j).S;
 }
 inkling2_verify8::mix_cfg inkling2_verify8::cfg_F8(int j, bool pre) {
     const auto I = inkling2_fused::info(j);
     if (pre) return {2, 8, 0, 0, 0, 0};
-    return {2, (I.starts ? 5 : 7) | 16, I.starts ? I.S + 1 : I.S, 1, 2, 1};
+    return {2, (I.starts ? 5 : 7) | 16, I.starts ? I.S + 1 : I.S, 1, I.pass > 0 ? 3 : 2, I.pass > 0 ? 0 : 1};
 }
 size_t inkling2_verify8::mix_pb8(const mix_cfg& C) { return C.pre == 3 ? P3 : C.pre == 2 ? (size_t)2 * D * 4 : (size_t)D * 4; }
 size_t inkling2_verify8::mix_bb8(const mix_cfg& C) {
@@ -170,6 +178,11 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     this->DUMP = at = up(at); at += 4096;
     this->MHV = at = up(at); at += (size_t)inkling2_fused::NAPP * 2 * 2 * NB * 128;
     this->AHV = at = up(at); at += (size_t)inkling2_fused::NAPP * NB * 8 * 128;
+    this->XCV = at = up(at); at += NB * XCS;
+    this->XFV = at = up(at); at += NB * XFS;
+    this->BANKV = at = up(at); at += NB * (size_t)D * 4;
+    this->MSGV = at = up(at); at += NB * MSGS;
+    this->MXV = at = up(at); at += (size_t)(NPASS - 1) * NB * 2 * 128;
     this->BA.resize(inkling2_fused::NAPP + 1);
     this->BF.resize(inkling2_fused::NAPP);
     this->BSA.resize(inkling2_fused::NAPP + 1);
@@ -180,7 +193,12 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
         this->BA[j] = at; at = up(at + 9 * this->BSA[j]);
         this->BSF[j] = up(mix_bb8(cfg_F8(j, false)));
         this->BF[j] = at; at = up(at + 9 * this->BSF[j]);
+        if (is_c(j)) {
+            this->BP[inkling2_fused::info(j).pass - 1] = at;
+            at = up(at + mix_bb8(cfg_P8(j)));
+        }
     }
+    this->BM = at; at = up(at + mix_bb8(cfg_M8()));
     {   // the token's output blocks (the final mix: later)
         this->BSA[inkling2_fused::NAPP] = up(mix_bb8({3, 1 | 2 | 4 | 16, (NL - 1) / BLOCK + 1, 1, 1, 1}));
         this->BA[inkling2_fused::NAPP] = at; at = up(at + 9 * this->BSA[inkling2_fused::NAPP]);
@@ -229,6 +247,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
 
 size_t inkling2_verify8::a_cur(int j, int t) const {
     const auto I = inkling2_fused::info(j);
+    if (is_c(j)) return this->BANKV + (size_t)t * D * 4;
     return I.starts ? st(t) + (size_t)I.S * D * 4 : this->BF[j] + (size_t)t * this->BSF[j] + CB;
 }
 size_t inkling2_verify8::f_cur(int j, int t) const { return this->BA[j + 1] + (size_t)t * this->BSA[j + 1] + CB; }
@@ -263,7 +282,7 @@ void inkling2_verify8::begin(const int* ids) {
             }
         }
         // the committed blocks into blocks 0 .. 8 (conv taps, ring rows, residual / queries)
-        const mix_cfg Ac = j > 0 ? inkling2_fused::cfg_A(j) : A, Fc = inkling2_fused::cfg_F(j);
+        const mix_cfg Ac = is_c(j) ? inkling2_fused::cfg_C() : j > 0 ? inkling2_fused::cfg_A(j) : A, Fc = inkling2_fused::cfg_F(j);
         const size_t na = inkling2_fused::mix_bb(Ac) - 0, nf = inkling2_fused::mix_bb(Fc);
         (void)I;
         const size_t ca = ((Ac.fl & 1) ? CB : 0) + ((Ac.fl & 2) ? RES : 0) + (size_t)Ac.nq * (1 + Ac.nn) * D * 4;
@@ -274,6 +293,16 @@ void inkling2_verify8::begin(const int* ids) {
             memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
         }
     }
+    for (int k = 0; k < NPASS - 1; k++) {
+        const int jc = CORE0 + (k + 1) * (CORE1 - CORE0);
+        const mix_cfg Cp = cfg_P8(jc);
+        for (int t = 0; t < NB; t++) {
+            hdr_mix(mxv(k, t, 0), cfg_M8(), t, 0);
+            hdr_mix(mxv(k, t, 1), Cp, t, 0);
+        }
+        memcpy(io_ + this->BP[k], fio + this->F.BP[k], (size_t)Cp.nq * D * 4);
+    }
+    memcpy(io_ + this->BM, fio + this->F.BM, (size_t)cfg_M8().nq * D * 4);
     this->io.sync_to_device();
 }
 
@@ -317,13 +346,14 @@ void inkling2_verify8::add_A(int j) {
     auto xout = [&](int t) { return s2job{this->XR + (size_t)t * 128, {1, (uint32_t)nx, 36, 32}, {0, (uint32_t)(XRS / 4), 256, 1}}; };
     auto curout = [&](size_t at) { return s2job{at, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}; };
     const size_t bb = mix_bb8(A);
+    const int tk = tk_at(j);
     if (j > 0) {
         std::vector<mtask> T;
         for (int r = 0; r < 7; r++) {
             const int rep = std::min(3, NB - r);
             mtask k;
             k.col = col(r);
-            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)A.S * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+            k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
             k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
             T.push_back(k);
         }
@@ -339,20 +369,51 @@ void inkling2_verify8::add_A(int j) {
                 k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)D * 4}, {blk, bb}};
                 k.outs = {xout(t)};
             } else {
-                k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)A.S * D * 4 + 3 * YU * 4}, {this->EYV + (size_t)t * 384, 0, true}, {blk, bb}};
-                k.outs = {curout(a_cur(j, t)), xout(t)};
+                k.mm = {{mhv(j, 0, 1, t), 128}};
+                if (A.S) k.mm.push_back({st(t), (size_t)A.S * D * 4 + 3 * YU * 4});
+                else k.mm.push_back({st(t) + (size_t)tk * D * 4, (size_t)3 * YU * 4});
+                k.mm.push_back({this->EYV + (size_t)t * 384, 0, true});
+                k.mm.push_back({blk, bb});
+                if (is_c(j)) k.outs = {curout(a_cur(j, t))};
+                else if (I.pass > 0) k.outs = {curout(a_cur(j, t)), s2job{xc(t), {1, 1, 1, (uint32_t)(nx * 36 * YU)}, {0, 0, 0, 1}}};
+                else k.outs = {curout(a_cur(j, t)), xout(t)};
             }
             T.push_back(k);
         }
         run_mix(T);
     }
-    (void)I;
+    if (is_c(j)) {
+        const int k = I.pass - 1;
+        const mix_cfg M = cfg_M8(), P = cfg_P8(j);
+        for (int w = 0; w < 2; w++) {   // the messages from [o11] and the pass output
+            std::vector<mtask> T;
+            for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
+                mtask m;
+                m.col = col(t);
+                m.mm = {{mxv(k, t, 0), 128}, {st(t) + (size_t)2 * D * 4, (size_t)D * 4}, {this->BANKV + (size_t)t * D * 4, (size_t)D * 4}, {this->BM, mix_bb8(M)}};
+                m.outs = {s2job{msg(t, CORE0, 0), {1, 1, 1, (uint32_t)(M.nq * 36 * YU)}, {0, 0, 0, 1}}};
+                T.push_back(m);
+            }
+            run_mix(T);
+        }
+        for (int w = 0; w < 2; w++) {   // the first attention mix over [h0] and o5
+            std::vector<mtask> T;
+            for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
+                mtask m;
+                m.col = col(t);
+                m.mm = {{mxv(k, t, 1), 128}, {st(t), (size_t)2 * D * 4}, {this->BP[k], mix_bb8(P)}};
+                m.outs = {s2job{xc(t), {1, 1, 1, (uint32_t)(P.nq * 36 * YU)}, {0, 0, 0, 1}}};
+                T.push_back(m);
+            }
+            run_mix(T);
+        }
+    }
 }
 
 void inkling2_verify8::add_proj(int j) {
     const auto I = inkling2_fused::info(j);
     const auto& P = I.three ? this->pl3 : this->pl1;
-    const auto& Dn = I.three ? this->dn3 : this->dn1;
+    const auto& Dn = I.glob ? this->dn3 : this->dn1;
     const inkling2_fused::layer_src& Ls = this->F.src[I.il];
     const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
     npu_sequence* s = this->seq;
@@ -451,7 +512,8 @@ void inkling2_verify8::add_F(int j) {
             k.col = col(t);
             k.mm = {{mhv(j, 1, 1, t), 128}, {st(t), (size_t)Fm.S * D * 4}, {this->OYV + (size_t)t * OYS, (size_t)2 * D * 4}, {this->BF[j] + (size_t)t * this->BSF[j], bb}};
             auto o1 = [&](size_t at) { return s2job{at + (size_t)t * 128, {1, 1, 36, 32}, {0, 0, 256, 1}}; };
-            k.outs = {{f_cur(j, t), {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, o1(this->R8H + X_OFF), o1(this->R8H + X_OFF + 36864), o1(this->X8 + X_OFF)};
+            if (I.pass > 0) k.outs = {{f_cur(j, t), {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, {this->XFV + (size_t)t * XFS, {1, 1, 1, (uint32_t)(36 * YU)}, {0, 0, 0, 1}}};
+            else k.outs = {{f_cur(j, t), {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, o1(this->R8H + X_OFF), o1(this->R8H + X_OFF + 36864), o1(this->X8 + X_OFF)};
             T.push_back(k);
         }
         run_mix(T);
@@ -476,7 +538,7 @@ void inkling2_verify8::add_moe(int j) {
     }
     for (int c = 0; c < 16; c++) s->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
     // routing: the hub in mode 2, top 8 on column 0 channel 1; its copies land after each row's block states
-    const int Sn = j + 1 < inkling2_fused::NAPP ? cfg_A8(j + 1, false).S : 0;
+    const int Sn = tk_at(j + 1);
     s->npu_maskwrite(HUB, 0x32038, 1, 1);
     s->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
     s->rtp_write(HUB, HUB_ARGS + 4 * 15, 2);
@@ -532,7 +594,7 @@ bool inkling2_verify8::submit(int stages) {
     return true;
 }
 
-bool inkling2_verify8::run_app(int j, int stages) {
+bool inkling2_verify8::run_seg(int j, int stages) {
     this->seq = this->app.seq();
     this->seq->clear_cmds();
     this->t_build = std::chrono::steady_clock::now();
@@ -543,6 +605,64 @@ bool inkling2_verify8::run_app(int j, int stages) {
     if (stages & ST_F) add_F(j);
     if (stages & ST_MOE) add_moe(j);
     return submit(stages);
+}
+
+// a loop pass's attention inputs, per row: the A mix's raw output(s) through the q / k / v controllers, then the norms
+// -> the projections' x regions (bf16, 36 chunks of 64 per row)
+void inkling2_verify8::host_attn_ctrl(int j) {
+    const auto I = inkling2_fused::info(j);
+    const layer_weights& L = this->F.w.layer[I.il];
+    uint8_t* io_ = this->io.data();
+    float y[D];
+    for (int t = 0; t < NB; t++)
+        for (int k = 0; k < 3; k++) {
+            const float* xk = (const float*)(io_ + xc(t) + (I.glob ? (size_t)k * CQ : 0));
+            const float* ms = (const float*)(io_ + msg(t, I.il, k));
+            control_norm(xk, ms, L.ctrl[k], I.glob ? L.qkv_norm[k] : L.attn_norm, y);
+            for (int i = 0; i < 36; i++) {
+                u16* d = (u16*)(io_ + this->XR + (size_t)k * XRS + (size_t)i * 1024 + (size_t)t * 128);
+                for (int c = 0; c < 64; c++) d[c] = f2bf(y[64 * i + c]);
+            }
+        }
+    sync_range(this->XR, 3 * XRS);
+}
+
+// the FFN input per row: the F mix's raw output through the ffn controller, the norm -> router / expert x (hi lo hi)
+void inkling2_verify8::host_ffn_ctrl(int j) {
+    const auto I = inkling2_fused::info(j);
+    const layer_weights& L = this->F.w.layer[I.il];
+    uint8_t* io_ = this->io.data();
+    float y[D];
+    for (int t = 0; t < NB; t++) {
+        control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
+        for (int i = 0; i < 36; i++) {
+            u16* h = (u16*)(io_ + this->R8H + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
+            u16* l = (u16*)(io_ + this->R8H + X_OFF + 36864 + (size_t)i * 1024 + (size_t)t * 128);
+            u16* e = (u16*)(io_ + this->X8 + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
+            for (int c = 0; c < 64; c++) {
+                const float v = y[64 * i + c];
+                h[c] = e[c] = f2bf(v);
+                l[c] = f2bf(v - bf2f(h[c]));
+            }
+        }
+    }
+    sync_range(this->R8H + X_OFF, 2 * 36864);
+    sync_range(this->X8 + X_OFF, 36864);
+}
+
+bool inkling2_verify8::run_app(int j, int stages) {
+    if (inkling2_fused::info(j).pass == 0) return run_seg(j, stages);
+    // loop passes: host controllers between the mixes and the steps that read their outputs
+    if (stages & ST_A) {
+        if (!run_seg(j, ST_A)) return false;
+        host_attn_ctrl(j);
+    }
+    const int mid = stages & (ST_PROJ | ST_ATTN | ST_OPROJ | ST_F);
+    if (mid) {
+        if (!run_seg(j, mid)) return false;
+        if (stages & ST_F) host_ffn_ctrl(j);
+    }
+    return !(stages & ST_MOE) || run_seg(j, ST_MOE);
 }
 
 #endif   // !FLM_USE_HRX

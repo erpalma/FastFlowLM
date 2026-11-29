@@ -40,6 +40,20 @@ public:
     // ---- io layout (byte offsets), for tests
     size_t ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
     size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
+    // loop passes: per row the A mix's raw outputs (3 x CQ), the F mix's (CQ), the pass output (BANK), the 48 messages
+    // of 12 layers x 4; the messages' / completion's headers; the first attention mix's block and the messages' queries
+    size_t XCV = 0, XFV = 0, BANKV = 0, MSGV = 0, MXV = 0, BM = 0;
+    size_t BP[inkling2_host::NPASS - 1] = {};
+    static constexpr size_t CQ = inkling2_fused::CQ;
+    static constexpr size_t XCS = 3 * CQ, XFS = CQ, MSGS = (size_t)48 * CQ;
+    size_t xc(int t) const { return this->XCV + (size_t)t * XCS; }
+    size_t msg(int t, int il, int k) const { return this->MSGV + (size_t)t * MSGS + ((size_t)(il - inkling2_host::CORE0) * 4 + k) * CQ; }
+    size_t mxv(int k, int t, int kind) const { return this->MXV + (((size_t)k * NB + t) * 2 + kind) * 128; }
+    /// \brief a loop pass's first application: the previous pass's completion (C mix), the messages (M), the first attention mix (P)
+    static bool is_c(int j) { const auto I = inkling2_fused::info(j); return I.pass > 0 && I.il == inkling2_host::CORE0; }
+    /// \brief the index of the state-sized slot of a row's ST where the top-k copy of application j - 1 lands (right after
+    ///        the states the mix of j reads; slot 4 where it has none)
+    static int tk_at(int j);
     static constexpr size_t XRS = 73728;                     // per x region: hi (36864 B), zeros
     static constexpr size_t PYS = (size_t)93 * 96 * 4;       // per row
     static constexpr size_t OXS = 24576;                     // per o-proj x region
@@ -89,6 +103,12 @@ private:
     static size_t mix_bb8(const mix_cfg& C);
     static mix_cfg cfg_A8(int j, bool pre);
     static mix_cfg cfg_F8(int j, bool pre);
+    static mix_cfg cfg_M8() { return {0, 0, 1, 4 * (inkling2_host::CORE1 - inkling2_host::CORE0), 3, 0}; }
+    static mix_cfg cfg_P8(int j) { return {0, 0, 1, inkling2_fused::info(j).glob ? 3 : 1, 3, 0}; }
+    bool run_seg(int j, int stages);
+    void host_attn_ctrl(int j);
+    void host_ffn_ctrl(int j);
+    void sync_range(size_t at, size_t n) { this->io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, n, at); }
     void hdr_mix(size_t at, const mix_cfg& C, int t, int rep);
     void add_A(int j);
     void add_proj(int j);

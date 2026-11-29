@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
         };
         if ((stages & inkling2_verify8::ST_A) && j > 0)
             report("in", "in", D, [&](int t, int i) {
-                return Fp(I.starts ? V.st(t) + (size_t)I.S * D * 4 : V.BF[j] + (size_t)t * V.BSF[j] + inkling2_verify8::CB)[i];
+                return Fp(V.a_cur(j, t))[i];
             }, 1e-1);
         if (stages & inkling2_verify8::ST_PROJ) {
             report("q", "q", QD, [&](int t, int i) { return Fp(V.PYV + (size_t)t * V.PYS + 29 * 384)[i]; }, 1e-1);
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
             report("xfhi", "xf", D, [&](int t, int i) { return bf(*((const uint16_t*)(io + V.R8H + 128 + (size_t)(i / 64) * 1024 + t * 128) + i % 64)); }, 1e-1);
         }
         if (stages & inkling2_verify8::ST_MOE) {
-            const int Sn = j + 1 < inkling2_fused::NAPP ? inkling2_fused::info(j + 1).S : 0;
+            const int Sn = inkling2_verify8::tk_at(j + 1);
             int same = 0, nr = 0;
             for (int t = 0; t < 8; t++) {
                 const auto* s = ref(t, I.slot, "sel");
