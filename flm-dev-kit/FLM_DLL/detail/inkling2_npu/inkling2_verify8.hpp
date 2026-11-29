@@ -122,7 +122,8 @@ private:
     struct seg {
         size_t at;
         size_t n;
-        bool ey = false;   // the experts' y gather of one row (3 dims)
+        bool ey = false;   // the experts' y gather of one row: union slots [0, nu) of both halves
+        int nu = 48;
     };
     struct s2job {
         size_t at;   // byte offset
@@ -139,8 +140,9 @@ private:
     };
     void plan(int nx, std::vector<pchan>& P, std::vector<dchan>& Dn);
     size_t lwv(int il) const { return (size_t)il * U_LAYER * 4736; }
-    static size_t mix_pb8(const mix_cfg& C);
-    static size_t mix_bb8(const mix_cfg& C);
+    static size_t mix_pb8(const mix_cfg& C, int nu = 48);
+    static size_t mix_bb8(const mix_cfg& C, int nu = 48);
+    int set_ey(int j);
     static mix_cfg cfg_A8(int j, bool pre);
     static mix_cfg cfg_F8(int j, bool pre);
     static mix_cfg cfg_Z8(bool pre) { return pre ? mix_cfg{3, 8, 0, 0, 0, 0} : mix_cfg{3, 1 | 2 | 4 | 16, (inkling2_host::NL - 1) / inkling2_host::BLOCK + 1, 1, 1, 1}; }

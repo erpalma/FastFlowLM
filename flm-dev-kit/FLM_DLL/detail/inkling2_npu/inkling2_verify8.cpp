@@ -35,8 +35,9 @@ constexpr size_t GB = (size_t)NC * 3 * UNIT;
 constexpr size_t A_LEN = 4 * UNIT - 128 - 3072, RB = 2 * UNIT, RING = 9 * UNIT, REC0 = 10 * UNIT;
 constexpr size_t LW = (size_t)353 * UNIT;   // inkling2_fused's per-layer stride in its argument 1 (unused: dense rows are ours)
 constexpr size_t PS = (size_t)93 * YU * 4;
-constexpr size_t EY_ROW = (size_t)96 * 12 * YU * 4;   // the experts' y gather of one row (bytes)
-constexpr size_t P3 = (size_t)3 * YU * 4 + EY_ROW;     // pre 3 prefix: top-k units, then the gather
+constexpr size_t EY_SLOT = (size_t)12 * YU * 4;   // the experts' y gather of one row: per half and union slot (bytes)
+// pre 3 prefix: top-k units, then the gather of union slots [0, nu) of both halves
+constexpr size_t P3(int nu) { return (size_t)3 * YU * 4 + (size_t)2 * nu * EY_SLOT; }
 
 bool batt_on() { static const bool b = !std::getenv("V8_BATT") || std::atoi(std::getenv("V8_BATT")) != 0; return b; }   // batched attention (4 rows per task)
 size_t up(size_t x) { return (x + 4095) / 4096 * 4096; }
@@ -155,16 +156,26 @@ inkling2_verify8::mix_cfg inkling2_verify8::cfg_F8(int j, bool pre) {
     if (pre) return {2, 8, 0, 0, 0, 0};
     return {2, (I.starts ? 5 : 7) | 16, I.starts ? I.S + 1 : I.S, 1, I.pass > 0 ? 3 : 2, I.pass > 0 ? 0 : 1};
 }
-size_t inkling2_verify8::mix_pb8(const mix_cfg& C) { return C.pre == 3 ? P3 : C.pre == 2 ? (size_t)2 * D * 4 : (size_t)D * 4; }
-size_t inkling2_verify8::mix_bb8(const mix_cfg& C) {
+size_t inkling2_verify8::mix_pb8(const mix_cfg& C, int nu) { return C.pre == 3 ? P3(nu) : C.pre == 2 ? (size_t)2 * D * 4 : (size_t)D * 4; }
+size_t inkling2_verify8::mix_bb8(const mix_cfg& C, int nu) {
     const size_t cb = (C.fl & 1) ? CB : 0, rb = (C.fl & 2) ? RES : 0, qb = (size_t)C.nq * (1 + C.nn) * D * 4;
-    const size_t total = X_OFF + (size_t)C.S * D * 4 + mix_pb8(C) + cb + rb + qb;
+    const size_t total = X_OFF + (size_t)C.S * D * 4 + mix_pb8(C, nu) + cb + rb + qb;
     return cb + rb + qb + ((total + UNIT - 1) / UNIT * UNIT - total);
 }
 void inkling2_verify8::hdr_mix(size_t at, const mix_cfg& C, int t, int rep) {
     int* mh = (int*)(this->io.data() + at);
     memset(mh, 0, 128);
     mh[0] = OP_MIX; mh[1] = C.pre; mh[2] = C.fl; mh[3] = this->p + t; mh[4] = C.S; mh[5] = C.nq; mh[6] = C.om; mh[7] = C.nn; mh[8] = t; mh[9] = rep;
+    if (C.pre == 3) { mh[2] |= 32; mh[10] = 8 * R_ROUNDS; }   // the gather's union slots: all until set_ey()
+}
+// the union slots the A (Z) mix of application j gathers: those of application j - 1's routing when its experts ran in
+// this verify (the slots past it carry weight 0), else all; into the 16 mix headers of j
+int inkling2_verify8::set_ey(int j) {
+    const int nu = this->hs.j == j - 1 && this->hs.j >= 0 ? std::clamp(this->hs.nu, 1, 8 * R_ROUNDS) : 8 * R_ROUNDS;
+    for (int kind = 0; kind < 2; kind++)
+        for (int t = 0; t < NB; t++) ((int*)(this->io.data() + mhv(j, 0, kind, t)))[10] = nu;
+    sync_range(mhv(j, 0, 0, 0), (size_t)2 * NB * 128);
+    return nu;
 }
 
 // the projection plan of nx inputs: channel -> x, groups, y slot runs
@@ -308,6 +319,7 @@ size_t inkling2_verify8::f_cur(int j, int t) const { return this->BA[j + 1] + (s
 
 void inkling2_verify8::begin(const int* ids) {
     this->pend.valid = false;
+    this->hs.j = -1;   // no routing of this verify yet (set_ey)
     const int p0 = this->p = this->F.pos;
     uint8_t* io_ = this->io.data();
     const uint8_t* fio = this->F.io.data();
@@ -439,7 +451,7 @@ void inkling2_verify8::run_mix(const std::vector<mtask>& T) {
         }
         int b = 0;
         for (const auto& m : k.mm) {
-            if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {1, 96, 12, 96}, {0, 9216, 768, 1});
+            if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {2, (uint32_t)m.nu, 12, 96}, {(uint32_t)(48 * 9216), 9216, 768, 1});
             else { s->npu_dma_memcpy_nd(1, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)m.at}, {1, 1, 1, (uint32_t)m.n}, {0, 0, 0, 1}); this->bacc += m.n; }
         }
     }
@@ -456,14 +468,15 @@ void inkling2_verify8::add_A(int j) {
     const int nx = A.nq;
     auto xout = [&](int t) { return s2job{this->XR + (size_t)t * 128, {1, (uint32_t)nx, 36, 32}, {0, (uint32_t)(XRS / 4), 256, 1}}; };
     auto curout = [&](size_t at) { return s2job{at, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}; };
-    const size_t bb = mix_bb8(A);
+    const int nu = j > 0 ? set_ey(j) : 0;
+    const size_t bb = mix_bb8(A, nu);
     const int tk = tk_at(j);
     // the ring-only pre-pass task of row r: its ring row into blocks r + 1 .. r + rep (block 8: the state after keep 8)
     auto pre = [&](int r, int c) {
         const int rep = std::min(3, NB - r);
         mtask k;
         k.col = c;
-        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true, nu}, {this->ZP, pad8(128 + P3(nu))}};
         k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
         if (own_cu(j, r)) k.outs.insert(k.outs.begin(), curout(this->CUV + (size_t)r * D * 4));
         return k;
@@ -497,7 +510,7 @@ void inkling2_verify8::add_A(int j) {
                 k.mm = {{mhv(j, 0, 1, t), 128}};
                 if (A.S) k.mm.push_back({st(t), (size_t)A.S * D * 4 + 3 * YU * 4});
                 else k.mm.push_back({st(t) + (size_t)tk * D * 4, (size_t)3 * YU * 4});
-                k.mm.push_back({this->EYV + (size_t)t * 384, 0, true});
+                k.mm.push_back({this->EYV + (size_t)t * 384, 0, true, nu});
                 k.mm.push_back({blk, bb});
                 if (is_c(j)) k.outs = {curout(a_cur(j, t))};
                 else if (I.pass > 0) k.outs = {curout(a_cur(j, t)), s2job{xc(t), {1, 1, 1, (uint32_t)(nx * 36 * YU)}, {0, 0, 0, 1}}};
@@ -830,12 +843,13 @@ void inkling2_verify8::add_Z() {
     const int p0 = this->p;
     const mix_cfg Z = cfg_Z8(false);
     auto col = [](int r) { return 1 + r % 7; };
-    const size_t bb = mix_bb8(Z);
+    const int nu = set_ey(j);
+    const size_t bb = mix_bb8(Z, nu);
     auto pre = [&](int r, int c) {   // as add_A's
         const int rep = std::min(3, NB - r);
         mtask k;
         k.col = c;
-        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk_at(j) * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
+        k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk_at(j) * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true, nu}, {this->ZP, pad8(128 + P3(nu))}};
         k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
         return k;
     };
@@ -850,7 +864,7 @@ void inkling2_verify8::add_Z() {
         for (int t = w ? 7 : 0; t < (w ? 8 : 7); t++) {
             mtask k;
             k.col = col(t);
-            k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)Z.S * D * 4 + 3 * YU * 4}, {this->EYV + (size_t)t * 384, 0, true}, {this->BA[j] + (size_t)t * this->BSA[j], bb}};
+            k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)Z.S * D * 4 + 3 * YU * 4}, {this->EYV + (size_t)t * 384, 0, true, nu}, {this->BA[j] + (size_t)t * this->BSA[j], bb}};
             k.outs = {{this->BANKV + (size_t)t * D * 4, {1, 1, 1, (uint32_t)(24 * YU)}, {0, 0, 0, 1}}, {this->XZV + (size_t)t * D * 2, {1, 1, 1, (uint32_t)(12 * YU)}, {0, 0, 0, 1}}};
             T.push_back(k);
         }

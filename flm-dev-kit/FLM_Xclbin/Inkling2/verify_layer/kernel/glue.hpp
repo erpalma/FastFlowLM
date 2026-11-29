@@ -27,9 +27,8 @@
 //            g / rms: out 0 fp32, 1 bf16, 2 (nq 1) bf16 hi, lo, hi, 3 fp32 then
 //            bf16 of the mix / rms (no g)
 
-//   OP_CTOUT (glue_dn only) a loop controller's output and the norm after it: [1] out mode (1 bf16, 2 bf16 hi, lo,
-//            hi); x, m (2304 fp32 each), then per 48 rows [16 | 16] x 3 (fp32: tanh f, tanh a, from OP_UP), then
-//            g (2304 fp32): out = x - tanh(f) x + tanh(a) m, y = out / rms(out) * g
+//   (OP_CTOUT, a loop controller's output, is not in the verify overlay: the verify's controllers run on the host;
+//   dropped for program memory)
 
 #include "aie_kernel_utils.h"
 #include "common.hpp"
@@ -203,12 +202,6 @@ __attribute__((noinline)) void rescale(float* st, float* sh, v32 m_new) {
 
 #if !GLUE_UP
 // OP_MIX's hot loops, pipelined (outside minsize)
-// sum of a[i] b[i] with ~fp32 products, n a multiple of 16
-__attribute__((noinline)) float dot_acc(const float* __restrict a, const float* __restrict b, int n) {
-    v16 acc = aie::zeros<float, 16>();
-    for (int i = 0; i < n; i += 16) acc = aie::add(acc, fmul(aie::load_v<16>(a + i), aie::load_v<16>(b + i)));
-    return aie::reduce_add(acc);
-}
 // native bf16 path: an fp32 x as bf16 hi + lo, products hi hi + hi lo + lo hi into fp32 accumulators (the same 3
 // products as fmul, without splitting both operands per product)
 using b32 = aie::vector<bf16, 32>;
@@ -686,12 +679,13 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
     }
 #else
     if (op == OP_MIX) {
-        const int pre = a1, fl = h[2], p = h[3], S = h[4], nq = h[5], om = h[6], nn = h[7], row = h[8], rep = (fl & 8) ? h[9] : (fl & 16) ? 0 : 1;
+        const int pre = a1, fl = h[2], p = h[3], S = h[4], nq = h[5], om = h[6], nn = h[7], row = h[8], rep = (fl & 8) ? h[9] : (fl & 16) ? 0 : 1, nh = h[10];
         float* const cu = a + S * DM;
         float* const t = a + M_T;
         float* const sc = a + M_SC;   // [0, 8) expert weights, [8, 13) 1 / rms, [16, 32) mix weights
         read((uint8*)a, 4 * S * DM);
         if (pre & 1) {   // 1: the top-k unit then 16 expert units; 3 (batched verify, row h[8]): ids, weights, union units then (half, union slot) experts
+                         //    (fl 32: slots [0, h[10]) per half)
             float* const w = t + 384;   // units [0, 288), slot weights [288, 336), their bf16 hi, lo [336, 384)
             const int n3 = pre == 3 ? 48 : 8;
             read((uint8*)w, (pre == 3 ? 3 : 1) * 4 * Y_UNIT);
@@ -709,9 +703,10 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
             bf16* const wh = (bf16*)(w + 336);
             for (int g = 0; g < 48; g += 16) split_scalars(wh + g, wh + 48 + g, sw + g);
             for (int c = 0; c < DM; c += 16) aie::store_v(cu + c, aie::zeros<float, 16>());
-            for (int s = 0; s < 2 * n3; s++) {
-                float* o = cu + (s >= n3) * 1152;
-                const int sl = s >= n3 ? s - n3 : s;
+            const int ng = pre == 3 && (fl & 32) ? nh : n3;   // fl 32: the host streams only slots [0, h[10]) of each half
+            for (int s = 0; s < 2 * ng; s++) {
+                float* o = cu + (s >= ng) * 1152;
+                const int sl = s >= ng ? s - ng : s;
                 for (int u = 0; u < 12; u += 4, o += 4 * Y_UNIT) axpy32(o, view(t, 16 * Y_UNIT), wh[sl], wh[48 + sl], 4 * Y_UNIT);
             }
         } else {
@@ -786,28 +781,6 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
                 write_hlh(cu, t);
             }
         }
-        give();
-    } else if (op == OP_CTOUT) {
-        float* const x = a;
-        const float* const m = a + DM;
-        float* const t = a + M_T;
-        read((uint8*)a, 8 * DM);
-        for (int c = 0; c < DM; c += 48) {
-            const float* fa = view(t, 4 * Y_UNIT);
-            for (int i = 0; i < 48; i += 16) {
-                const v16 xv = aie::load_v<16>(x + c + i);
-                aie::store_v(x + c + i, aie::add(aie::sub(xv, fmul(aie::load_v<16>(fa + 2 * i), xv)),
-                                                 fmul(aie::load_v<16>(fa + 2 * i + 16), aie::load_v<16>(m + c + i))));
-            }
-        }
-        const v16 r = rsqrt_mean(dot_acc(x, x, DM), 1.0f / DM);
-        for (int c = 0; c < DM; c += Y_UNIT) {
-            const float* g = view(t, 4 * Y_UNIT);
-            for (int k = 0; k < Y_UNIT; k += 16) aie::store_v(x + c + k, fmul(fmul(aie::load_v<16>(x + c + k), r), aie::load_v<16>(g + k)));
-        }
-        if (a1 == 1)
-            for (int c = 0; c < DM; c += 2 * Y_UNIT) { float* y = y_get(); to_bf16((bf16*)y, x + c, 2 * Y_UNIT); y_put(); }
-        else write_hlh(x, t);
         give();
     }
 #endif
