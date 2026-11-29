@@ -535,6 +535,83 @@ int main(int argc, char** argv) {
         compare(B, H, "B (NPU verify) vs H (host fp32)");
         return 0;
     }
+    // E2E_FORCED=1: trajectory-independent acceptance. Plain greedy once (the fixed text F = tok0 .. tok_N), then cycles on
+    // F: anchor F[i] at position P + i, draft 7, verify [F[i], drafts], forced accept k = the longest draft prefix equal to
+    // F[i + 1 ..] (k <= depth), commit k + 1 (rollback(k + 1): the committed rows are F's tokens), next anchor F[i + k + 1].
+    // Every run sees the same text; the drafter's context is the target's taps of F. Also per cycle: the verify-gated
+    // length (the longest prefix whose verify row argmax equals the draft, as speculation would accept here) and the verify
+    // rows that disagree with F on F's own tokens. One natural speculation run as well. E2E_DUMP=prefix writes
+    // prefix.{plain,spec,lens,flens}
+    if (std::getenv("E2E_FORCED")) {
+        const plain_run p = do_plain();
+        const spec_run s = do_spec(&p);
+        const std::vector<int>& F = p.toks;   // n_new + 1 tokens
+        if (e.restore() != P) throw std::runtime_error("restore");
+        dr.reset();
+        tbuf.resize((size_t)P * TAPROW);
+        if (!e.read_taps(0, P, tbuf.data())) throw std::runtime_error("prompt taps not kept");
+        dr.extend(0, P, tbuf.data());
+        std::vector<int> flens, vlens;
+        int vdis = 0, vrows = 0, i = 0;
+        bool fallback = false;
+        while (i < n_new) {
+            const int pos = P + i;
+            const int have = dr.context_length();
+            if (have < pos) {
+                tbuf.resize((size_t)(pos - have) * TAPROW);
+                if (!e.read_taps(have, pos - have, tbuf.data())) throw std::runtime_error("taps missing at " + std::to_string(have));
+                dr.extend(have, pos - have, tbuf.data());
+            }
+            inkling2_host::embed_token(hm.w(), F[i], anchor_emb.data());
+            int blk[R];
+            blk[0] = F[i];
+            dr.draft(pos, F[i], anchor_emb.data(), mask_emb.data(), no_lm, blk + 1);
+            e.verify(blk, vlog.data());
+            fallback |= !e.last_verify_on_npu();
+            int k = 0;
+            while (k < depth && i + k + 1 <= n_new && blk[k + 1] == F[i + k + 1]) k++;
+            int kv = 0;
+            while (kv < depth && argmax(vlog.data() + (size_t)kv * VPAD, V) == blk[kv + 1]) kv++;
+            for (int j = 0; j <= k && i + j + 1 <= n_new; j++) {
+                const float* row = vlog.data() + (size_t)j * VPAD;
+                const top2 rt = top_two([&](int c) { return row[c]; }, V);
+                vrows++;
+                if (rt.a != F[i + j + 1]) {
+                    vdis++;
+                    if (vdis <= 12)
+                        std::printf("   forced: verify row disagrees with F at index %d: row argmax %d %.4f, F %d %.4f (gap %.4f), plain forward gap %.4f\n",
+                                    i + j + 1, rt.a, rt.va, F[i + j + 1], row[F[i + j + 1]], rt.va - row[F[i + j + 1]], p.t2[i + j].va - p.t2[i + j].vb);
+                }
+            }
+            e.rollback(k + 1);
+            flens.push_back(k + 1);
+            vlens.push_back(std::min(kv, k) + 1);
+            i += k + 1;
+        }
+        double fal = 0, val = 0, sal = 0;
+        for (int l : flens) fal += l;
+        for (int l : vlens) val += l;
+        for (int l : s.lens) sal += l;
+        int sdiff = -1;
+        for (int j = 0; j < n_new + 1; j++) if (s.toks[j] != p.toks[j]) { sdiff = j; break; }
+        int hist[R + 1] = {0};
+        for (int l : flens) hist[l]++;
+        std::printf("   forced accept-length histogram:");
+        for (int l = 1; l <= R; l++) std::printf(" %d:%d", l, hist[l]);
+        std::printf("\nFORCED P=%d new=%d depth=%d: forced AL %.3f (%zu cycles) | verify-gated AL on F %.3f | verify rows vs F: %d/%d disagree | "
+                    "natural spec AL %.3f (%zu cycles), first diff vs plain %d%s\n",
+                    P, n_new, depth, fal / flens.size(), flens.size(), val / vlens.size(), vdis, vrows, sal / s.lens.size(), s.lens.size(), sdiff,
+                    fallback || s.host_fallback ? " HOST FALLBACK" : "");
+        if (const char* dp = std::getenv("E2E_DUMP")) {
+            auto dump = [&](const char* ext, const std::vector<int>& v) {
+                std::ofstream f(std::string(dp) + ext);
+                for (int x : v) f << x << '\n';
+            };
+            dump(".plain", p.toks); dump(".spec", s.toks); dump(".lens", s.lens); dump(".flens", flens);
+        }
+        return fallback || s.host_fallback ? 1 : 0;
+    }
+
     // warm-up of neither path: the first rep is reported like the others
     std::vector<double> p_tps, s_tps, s_al, s_cyc, s_ext, s_draft, s_ver, s_rb, s_glue, s_pext;
     int bad = 0;
