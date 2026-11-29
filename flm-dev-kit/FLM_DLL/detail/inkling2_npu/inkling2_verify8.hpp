@@ -38,7 +38,7 @@ public:
     int position() const { return this->p; }
 
     // ---- io layout (byte offsets), for tests
-    size_t ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
+    size_t ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, CUV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
     size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
     // loop passes: per row the A mix's raw outputs (3 x CQ), the F mix's (CQ), the pass output (BANK), the 48 messages
     // of 12 layers x 4; the messages' / completion's headers; the first attention mix's block and the messages' queries
@@ -53,6 +53,7 @@ public:
     static bool is_c(int j) { const auto I = inkling2_fused::info(j); return I.pass > 0 && I.il == inkling2_host::CORE0; }
     /// \brief the index of the state-sized slot of a row's ST where the top-k copy of application j - 1 lands (right after
     ///        the states the mix of j reads; slot 4 where it has none)
+    static bool own_cu(int j, int t);
     static int tk_at(int j);
     static constexpr size_t XRS = 73728;                     // per x region: hi (36864 B), zeros
     static constexpr size_t PYS = (size_t)93 * 96 * 4;       // per row

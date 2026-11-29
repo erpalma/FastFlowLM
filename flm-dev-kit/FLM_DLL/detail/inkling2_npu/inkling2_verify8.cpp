@@ -103,6 +103,7 @@ inkling2_verify8::mix_cfg inkling2_verify8::cfg_A8(int j, bool pre) {
     }
     return {3, 1 | 2 | 4 | 16, I.S, I.glob ? 3 : 1, 1, 1};
 }
+bool inkling2_verify8::own_cu(int j, int t) { return j > 0 && !is_c(j) && t < 7; }
 int inkling2_verify8::tk_at(int j) {
     if (j >= inkling2_fused::NAPP || is_c(j)) return 4;
     return inkling2_fused::info(j).S;
@@ -175,6 +176,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     this->NOPU = this->X8 + 8 * UNIT;
     this->RYV = at = up(at); at += 2 * UNIT;
     this->EYV = at = up(at); at += (size_t)2 * R_ROUNDS * 8 * 12 * 8 * YU * 4;
+    this->CUV = at = up(at); at += (size_t)NB * D * 4;   // each row's pre-pass cu (rows 0 .. 6)
     this->DUMP = at = up(at); at += 4096;
     this->MHV = at = up(at); at += (size_t)(inkling2_fused::NAPP + 1) * 2 * 2 * NB * 128;
     this->AHV = at = up(at); at += (size_t)inkling2_fused::NAPP * NB * 8 * 128;
@@ -270,10 +272,13 @@ void inkling2_verify8::begin(const int* ids) {
         const auto I = inkling2_fused::info(j);
         const mix_cfg A = cfg_A8(j, false), Ap = cfg_A8(j, true), Fm = cfg_F8(j, false), Fp = cfg_F8(j, true);
         for (int t = 0; t < NB; t++) {
-            hdr_mix(mhv(j, 0, 1, t), A, t, 0);
+            const bool own = own_cu(j, t);
+            mix_cfg A1 = A;
+            if (own) A1.pre = 0;   // the pre-pass left this row's cu in CUV
+            hdr_mix(mhv(j, 0, 1, t), A1, t, 0);
             hdr_mix(mhv(j, 1, 1, t), Fm, t, 0);
             const int rep = std::min(3, NB - t);
-            hdr_mix(mhv(j, 0, 0, t), Ap, t, rep);
+            hdr_mix(mhv(j, 0, 0, t), Ap, t, rep + own);
             hdr_mix(mhv(j, 1, 0, t), Fp, t, rep);
             const int pp = p0 + t;
             const float tau = I.glob ? (float)(1.0 + LOG_SCALE_ALPHA * std::log(std::max(1.0, (pp + 1) / (double)LOG_SCALE_FLOOR))) : 1.0f;
@@ -376,6 +381,7 @@ void inkling2_verify8::add_A(int j) {
             k.col = col(r);
             k.mm = {{mhv(j, 0, 0, r), 128}, {st(r) + (size_t)tk * D * 4, (size_t)3 * YU * 4}, {this->EYV + (size_t)r * 384, 0, true}, {this->ZP, pad8(128 + P3)}};
             k.outs = {{this->BA[j] + (size_t)(r + 1) * this->BSA[j] + (size_t)(4 + ((p0 + r) & 3)) * 384, {1, (uint32_t)rep, 24, 96}, {0, (uint32_t)(this->BSA[j] / 4), 768, 1}}};
+            if (own_cu(j, r)) k.outs.insert(k.outs.begin(), curout(this->CUV + (size_t)r * D * 4));
             T.push_back(k);
         }
         run_mix(T);
@@ -389,6 +395,16 @@ void inkling2_verify8::add_A(int j) {
             if (j == 0) {
                 k.mm = {{mhv(j, 0, 1, t), 128}, {st(t), (size_t)D * 4}, {blk, bb}};
                 k.outs = {xout(t)};
+            } else if (own_cu(j, t)) {
+                mix_cfg A1 = A;
+                A1.pre = 0;
+                k.mm = {{mhv(j, 0, 1, t), 128}};
+                if (A.S) k.mm.push_back({st(t), (size_t)A.S * D * 4});
+                k.mm.push_back({this->CUV + (size_t)t * D * 4, (size_t)D * 4});
+                k.mm.push_back({blk, mix_bb8(A1)});
+                k.outs = {curout(a_cur(j, t))};
+                if (I.pass > 0) k.outs.push_back(s2job{xc(t), {1, 1, 1, (uint32_t)(nx * 36 * YU)}, {0, 0, 0, 1}});
+                else k.outs.push_back(xout(t));
             } else {
                 k.mm = {{mhv(j, 0, 1, t), 128}};
                 if (A.S) k.mm.push_back({st(t), (size_t)A.S * D * 4 + 3 * YU * 4});
