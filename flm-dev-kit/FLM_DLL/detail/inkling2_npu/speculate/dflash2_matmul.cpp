@@ -9,6 +9,8 @@
 /// reads x from the stream; the host rewrites it every run, one copy per channel) and then the slice's units, [pair][column
 /// block]; one BD per channel feeds all of it. The io BO takes the y units: per slice, per pair, two 96-float units whose
 /// first 64 floats are [row 8][token 8].
+#include <map>
+#include <array>
 #include "dflash2_matmul.hpp"
 
 #include <algorithm>
@@ -79,6 +81,8 @@ struct npu_matmul::impl {
     npu_xclbin_manager* mgr_unused = nullptr;
     npu_app_manager* am = nullptr;
     npu_app app;
+    std::map<std::array<size_t, 6>, npu_app> shape_app;   // one executable per matrix shape (weights bound at a byte offset)
+    std::map<std::array<int, 4>, npu_app> attn_app;       // per visible-block range
     std::vector<matrix> m;
     buffer<uint8_t> io, wt;
     size_t wt_bytes = 0, io_bytes = 0;
@@ -283,22 +287,27 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
                     xq[((size_t)(hl * 2 + k / 64) * 8 + t) * 64 + k % 64] = t < T ? f2bf(Q[(size_t)t * A_QD + (4 * g + hl) * 128 + k] * qscale) : (uint16_t)0;
         s.a_wt.sync_range_to_device_exact(((size_t)layer * NCH + c) * A_CU * UNIT, (size_t)(X_OFF + 8192));
     }
-    npu_sequence* seq = s.app.seq();
-    seq->clear_cmds();
     const size_t yc = (size_t)A_YU * YU;
-    for (int c = 0; c < NCH; c++) {
-        const int col = c % 8, r = c / 8;
-        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * yc)}, {1, 1, 1, (uint32_t)yc}, {0, 0, 0, 1});
-        const size_t cb = ((size_t)layer * NCH + c) * A_CU * UNIT;
-        const int sl = c % 2, bb = b0[sl], nb = nbk[sl];
-        // header + Q, the first pass's K units of the blocks, then per block its K and V^T units
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(8 + 3 * r), chn(r), {0, 0, 0, (uint32_t)cb}, {1, 1, 1, (uint32_t)(A_HDRU * UNIT)}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(9 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 8 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(8 * nb * UNIT)}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(10 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 32 + 16 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(16 * nb * UNIT)}, {0, 0, 0, 1});
+    const std::array<int, 4> key = {b0[0], nbk[0], b0[1], nbk[1]};
+    auto it = s.attn_app.find(key);
+    if (it == s.attn_app.end()) {
+        it = s.attn_app.emplace(key, s.am->create_app()).first;
+        npu_sequence* seq = it->second.seq();
+        seq->clear_cmds();
+        for (int c = 0; c < NCH; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * yc)}, {1, 1, 1, (uint32_t)yc}, {0, 0, 0, 1});
+            const size_t cb = (size_t)c * A_CU * UNIT;
+            const int sl = c % 2, bb = b0[sl], nb = nbk[sl];
+            // header + Q, the first pass's K units of the blocks, then per block its K and V^T units
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(8 + 3 * r), chn(r), {0, 0, 0, (uint32_t)cb}, {1, 1, 1, (uint32_t)(A_HDRU * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(9 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 8 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(8 * nb * UNIT)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(10 + 3 * r), chn(r), {0, 0, 0, (uint32_t)(cb + (size_t)(A_HDRU + 32 + 16 * bb) * UNIT)}, {1, 1, 1, (uint32_t)(16 * nb * UNIT)}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->cmds2seq();
     }
-    for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
-    seq->cmds2seq();
-    xrt::run run = s.app.create_run(s.a_io, s.a_wt);
+    xrt::run run = it->second.create_run(s.a_io, bound_arg{&s.a_wt, (size_t)layer * NCH * A_CU * UNIT});
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: attention run did not complete");
     s.a_io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)NCH * yc * 4, 0);
@@ -350,17 +359,22 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
-    npu_sequence* seq = s.app.seq();
-    seq->clear_cmds();
-    for (int c = 0; c < NCH; c++) {
-        const int col = c % 8, r = c / 8;
-        seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.y_units * YU)}, {1, 1, 1, (uint32_t)(mx.y_units * YU)}, {0, 0, 0, 1});
-        seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(mx.off + (size_t)c * mx.ch_bytes)}, {1, 1, 1, (uint32_t)mx.ch_bytes}, {0, 0, 0, 1});
+    const std::array<size_t, 6> key = {(size_t)mx.nsl, (size_t)mx.hdr, (size_t)mx.npc, (size_t)mx.ncb, mx.y_units, mx.ch_bytes};
+    auto it = s.shape_app.find(key);
+    if (it == s.shape_app.end()) {
+        it = s.shape_app.emplace(key, s.am->create_app()).first;
+        npu_sequence* seq = it->second.seq();
+        seq->clear_cmds();
+        for (int c = 0; c < NCH; c++) {
+            const int col = c % 8, r = c / 8;
+            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.y_units * YU)}, {1, 1, 1, (uint32_t)(mx.y_units * YU)}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)((size_t)c * mx.ch_bytes)}, {1, 1, 1, (uint32_t)mx.ch_bytes}, {0, 0, 0, 1});
+        }
+        for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
+        seq->cmds2seq();
     }
-    for (int c = 0; c < NCH; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
-    seq->cmds2seq();
     const auto t2 = std::chrono::steady_clock::now();
-    xrt::run run = s.app.create_run(s.io, s.wt);
+    xrt::run run = it->second.create_run(s.io, bound_arg{&s.wt, mx.off});
     run.start();
     if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: run did not complete");
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
