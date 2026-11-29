@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
                 double e = 0, s = 0;
                 for (int i = 0; i < std::min(n, (int)r->size()); i++) { const double d = (double)got(t, i) - (*r)[i]; e += d * d; s += (double)(*r)[i] * (*r)[i]; }
                 worst = std::max(worst, std::sqrt(e / std::max(s, 1e-30)));
+                if (getenv("V8_ROWS")) printf("[%d:%.1e]", t, std::sqrt(e / std::max(s, 1e-30)));
                 nr++;
             }
             if (!nr) { printf(" %s:no-ref", what); return; }
