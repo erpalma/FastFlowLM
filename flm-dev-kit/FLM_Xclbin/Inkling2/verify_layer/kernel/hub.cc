@@ -33,12 +33,19 @@ static void trace(volatile uint32_t* tr, const int32_t* args, uint32_t v) {
 // MoE call for 8 tokens (args[15] = 3): one round of expert slots. tk holds the union of the tokens' experts, U[0 .. nu);
 // round rho gives column e the expert U[8 rho + e] (none: a NOP task). Per channel: the header + x task (8 units at
 // args[16, 17], a NOP unit at that + args[19]; shim BD HDR_BD + ch), then the expert's half of gate_up (GU_BD + ch) and
-// down (DN_BD + ch); args[18] = rho, [11 .. 14] as above.
+// down (DN_BD + ch); args[18] = rho, [11 .. 14] as above. The host's share (args[20] = c > 0, args[21] = the sequence's
+// rounds R): the NPU takes slots [0, 8 k), k = min(R, ceil((nu - c) / 8)), the host the rest (same k on both sides).
 static constexpr uint32_t HDR_BD = 10, HDR_BYTES = 8 * UNIT;
 static constexpr int TK_IDS = 1152, TK_WTS = 1216, TK_UNION = 1280, TK_NU = 1344, TK_OVF = 1345, R_MAX = 6;   // int32 words of tk; rounds
 
 static void experts8(uint32_t* out, const int32_t* args, const int32_t* tk) {
-    const uint32_t rho = (uint32_t)args[18], nu = (uint32_t)tk[TK_NU];
+    const uint32_t rho = (uint32_t)args[18], nt = (uint32_t)tk[TK_NU], hc = (uint32_t)args[20];
+    uint32_t nu = nt;
+    if (hc > 0) {
+        uint32_t k = nt > hc ? (nt - hc + 7) / 8 : 0;
+        if (k > (uint32_t)args[21]) k = (uint32_t)args[21];
+        if (8 * k < nu) nu = 8 * k;
+    }
     const uint32_t h_lo = (uint32_t)args[16], h_hi = (uint32_t)args[17], nop = (uint32_t)args[19];
     const uint32_t gu_lo = (uint32_t)args[11], gu_hi = (uint32_t)args[12], dn_lo = (uint32_t)args[13], dn_hi = (uint32_t)args[14];
     for (uint32_t c = 0; c < 16; c++) {

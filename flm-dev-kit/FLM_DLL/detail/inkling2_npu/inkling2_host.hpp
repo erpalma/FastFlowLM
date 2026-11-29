@@ -320,6 +320,10 @@ extern std::function<void(int slot, const char* tag, const float* x, int n)> dec
 /// \brief one token of a loop pass input: rms_norm(control(x, message m)) * g (the NPU decode's controller step)
 void control_norm(const float* x, const float* m, const loop_ctrl& c, const float* g, float* out);
 
+/// \brief routed experts of some rows without the weights: z = down(situ(gate_up x)) for n experts, expert i on count[i]
+///        consecutive rows of x [rows][D] (z [rows][D]); `threads` OpenMP threads, 0: the current team (the verify's host share of a visit)
+void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z, int threads);
+
 /// \brief logits[VOCAB] = softcap(lm_head . x) of one final-normed token
 void lm_head(const weights& w, const float* x, float* logits);
 

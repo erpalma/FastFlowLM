@@ -191,6 +191,8 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
     const int n0 = this->v8->n_run;
     const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post;
+    const double h0 = this->v8->t_host, m0 = this->v8->t_merge, rt0 = this->v8->t_route;
+    const int ho0 = this->v8->hovf, hk0 = this->v8->hk_sum, hn0 = this->v8->hn_sum, hu0 = this->v8->hnu_sum, hv0 = this->v8->hvisits;
     this->v8->begin(ids);
     this->v8->chain = true;
     const auto T1 = now();
@@ -229,6 +231,10 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
         std::fprintf(stderr, "v8 time: begin %.1f apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f commit %.1f taps %.1f total %.1f ms\n",
                      ms(T0, T1), ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
                      this->v8->n_run - n0, ms(T2, T3), ms(T3, T4), ms(T4, T5), ms(T0, T5));
+        if (const int hv = this->v8->hvisits - hv0)
+            std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f%s\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
+                         (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv,
+                         this->v8->hcheck ? (" check rms(npu - host) / rms(host) " + std::to_string(std::sqrt(this->v8->hck_max / (this->v8->hck_ref + 1e-30)))).c_str() : "");
     }
     this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
     this->verify_base = p0;

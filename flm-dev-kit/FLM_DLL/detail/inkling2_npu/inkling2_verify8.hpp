@@ -26,7 +26,7 @@ class inkling2_verify8 {
 public:
     static constexpr int NB = 8;
     /// \brief step bits of run_app
-    enum { ST_A = 1, ST_PROJ = 2, ST_ATTN = 4, ST_OPROJ = 8, ST_F = 16, ST_MOE = 32, ST_ALL = 63, ST_Z = 64 };
+    enum { ST_A = 1, ST_PROJ = 2, ST_ATTN = 4, ST_OPROJ = 8, ST_F = 16, ST_MOE = 32, ST_ALL = 63, ST_Z = 64, ST_EXP = 128, ST_HR = 256 };
 
     inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused);
 
@@ -38,7 +38,7 @@ public:
     int position() const { return this->p; }
 
     // ---- io layout (byte offsets), for tests
-    size_t ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, CUV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
+    size_t HRT = 0, ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, CUV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;
     size_t PHV = 0, MHV = 0, AHV = 0, XB = 0;
     // loop passes: per row the A mix's raw outputs (3 x CQ), the F mix's (CQ), the pass output (BANK), the 48 messages
     // of 12 layers x 4; the messages' / completion's headers; the first attention mix's block and the messages' queries
@@ -83,7 +83,21 @@ public:
     /// \brief true: every run brings the whole io back (tests); false: only the ranges the host reads (`want`)
     bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
-    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0;
+    double t_run = 0, t_seq = 0, t_create = 0, t_sync = 0, t_ctrl = 0, t_post = 0, t_host = 0, t_merge = 0;
+    /// \brief the host's share of each visit's experts (INKLING2_V8_HOST = c, default 16 (A/B: hc 8 .. 24, 16 fastest), 0: none):
+    ///        with c > 0 and the hub routing a visit's MoE step is two runs (router + routing, then the expert rounds); the NPU takes union slots [0, 8 k), k = min(hr, ceil((nu - c) / 8)),
+    ///        the host the rest on `hthreads` threads while the rounds run, its y written into the slots after them
+    int hc = 16, hr = 6, hthreads = 0;   // hthreads 0: the process's OpenMP team
+    bool hcheck = false;     // INKLING2_V8_HOST_CHECK: the host also computes the NPU's slots and compares (test)
+    /// \brief the host routes (INKLING2_V8_HROUTE, default on): router (fp32) + top 8 + union on the host from the FFN input,
+    ///        the tables streamed to the hub-adjacent core; a visit's MoE step is one run (the tables' copies + the expert
+    ///        rounds, ST_HR) after the F step, with no router channels or hub routing on the NPU
+    bool hroute = true;
+    bool hrcheck = false;    // INKLING2_V8_HRCHECK (test, NPU routing): the host routing beside it, compared per visit
+    int hovf = 0;            // visits whose union had more than 8 R_ROUNDS experts (dropped as on the NPU)
+    double t_route = 0;
+    double hck_max = 0, hck_ref = 0;
+    int hk_sum = 0, hn_sum = 0, hnu_sum = 0, hvisits = 0;
     int n_run = 0;
     double t_by[128] = {};
     int n_by[128] = {};
@@ -134,7 +148,22 @@ private:
     void add_attn(int j);
     void add_oproj(int j);
     void add_F(int j);
-    void add_moe(int j);
+    void add_moe(int j, bool experts);
+    void add_experts(int j);
+    void add_hcopy(int j);
+    void host_route(int j);
+    void hroute_check(int j);
+    bool run_experts(int j);
+    void host_experts();
+    void host_merge();
+    struct hshare {
+        int j = -1, k = 0, nu = 0, n = 0, n0 = 0;   // n experts in slots [first, nu) (check: n0 of them in [0, 8 k) first)
+        std::vector<int> slot, exp, cnt, row;        // per expert: union slot, id, rows; per pair: row
+        std::vector<float> X, Z;
+        int ids[64], uni[64], nt = 0;   // host routing: per row the top 8, the union U[0 .. nt), nt <= 8 R_ROUNDS
+        float wts[64];
+        std::vector<float> xr;          // [NB][D] the router's x
+    } hs;
     void add_Z();
     struct prep_t {
         xrt::run run;

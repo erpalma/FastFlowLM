@@ -433,6 +433,8 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             // m of channel c at [8 r + m]) as 6144 contiguous bytes; the hub routes the 8 tokens (mode 2) and the ids,
             // weights and the union of the experts come back as 3 y units: [ids int32 8 x 8][nu][overflow], [weights 8 x 8],
             // [union int32 48]. tk = [logits 8 x 128][bias 128][ids 64][weights 64][union 64: 48 used][nu]
+            // header word 2 = 1: the host routed, raw = [ids int32 64][weights 64][union int32 64: 48 used][nu][overflow],
+            // taken as the routing as it is (the hub is not started)
             float* const raw = (float*)(sc + T_RAW);
             float* const bias = (float*)(sc + T_BIAS);
             read((uint8*)bias, 512);
@@ -440,6 +442,17 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             give();
             _up_lock_acquire(TK_PROD);
             mem_barrier();
+            if (a2 == 1) {
+                const int32_t* const ri = (const int32_t*)raw;
+                for (int i = 0; i < 64; i += 16) {
+                    aie::store_v(tkb + TK_IDS + i, aie::load_v<16>(ri + i));
+                    aie::store_v(tkb + TK_WTS + i, aie::load_v<16>(ri + 64 + i));
+                    aie::store_v(tkb + TK_UNION + i, aie::load_v<16>(ri + 128 + i));
+                }
+                tkb[TK_NU] = ri[192];
+                tkb[TK_OVF] = ri[193];
+                mem_barrier();
+            } else {
             float* const tk = (float*)tkb;
             for (int c = 0; c < 16; c++)
                 for (int r = 0; r < 8; r++)
@@ -449,6 +462,7 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             _up_lock_release(TK_CONS);
             _up_lock_acquire(TK_DONE);
             mem_barrier();
+            }
             // header word 1 = copies of the 3 y units (one per row's A-mix stream; 0: one)
             for (int rp = 0, nrp = a1 > 0 ? a1 : 1; rp < nrp; rp++) {
             float* y = y_get();

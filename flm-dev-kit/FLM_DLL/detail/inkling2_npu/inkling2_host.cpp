@@ -1370,6 +1370,35 @@ void control_norm(const float* x, const float* m, const loop_ctrl& c, const floa
     rms_norm(out, y->data(), g, D);
 }
 
+void expert_rows(const layer_weights& L, int n, const int* expert, const int* count, const float* x, float* z, int threads) {
+    int M = 0;
+    std::vector<int> start(n + 1, 0);
+    for (int i = 0; i < n; i++) start[i + 1] = M += count[i];
+    if (M == 0) return;
+    static thread_local std::vector<float> GU, A;
+    if (GU.size() < (size_t)M * 2 * FF) GU.resize((size_t)M * 2 * FF);
+    if (A.size() < (size_t)M * FF_PAD) A.resize((size_t)M * FF_PAD, 0.0f);   // pad columns stay 0
+    const int saved = omp_get_max_threads(), rbe = D / QROWS;
+    if (threads > 0) omp_set_num_threads(threads);   // a team size change costs the next regions ~0.2 ms each: 0 keeps it
+    std::vector<mm_job> jobs;
+    for (int i = 0; i < n; i++)
+        if (count[i]) jobs.push_back({L.gate_up.rows(expert[i] * rbe, 2 * FF), x + (size_t)start[i] * D, D, count[i], GU.data() + (size_t)start[i] * 2 * FF, 2 * FF});
+    qmm(jobs);
+    float* const gup = GU.data();   // the buffers are this thread's (thread_local): the team gets the pointers
+    float* const ap = A.data();
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < M; r++) {
+        const float* gu = gup + (size_t)r * 2 * FF;
+        float* a = ap + (size_t)r * FF_PAD;
+        for (int i = 0; i < FF; i += 16) _mm512_storeu_ps(a + i, situ16(_mm512_loadu_ps(gu + i), _mm512_loadu_ps(gu + FF + i)));
+    }
+    jobs.clear();
+    for (int i = 0; i < n; i++)
+        if (count[i]) jobs.push_back({L.down.rows(expert[i] * rbe, D), A.data() + (size_t)start[i] * FF_PAD, FF_PAD, count[i], z + (size_t)start[i] * D, D});
+    qmm(jobs);
+    if (threads > 0) omp_set_num_threads(saved);
+}
+
 void lm_head(const weights& w, const float* x, float* logits) {
     std::vector<float> full(VOCAB_PAD);
     qmm({{w.lm_head, x, D, 1, full.data(), VOCAB_PAD}});

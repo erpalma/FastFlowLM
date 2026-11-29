@@ -164,6 +164,12 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
         this->app.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
     plan(1, this->pl1, this->dn1);
     plan(3, this->pl3, this->dn3);
+    if (const char* e = getenv("INKLING2_V8_HOST")) this->hc = std::max(0, atoi(e));
+    if (const char* e = getenv("INKLING2_V8_HOST_R")) this->hr = std::clamp(atoi(e), 0, this->R_ROUNDS);
+    if (const char* e = getenv("INKLING2_V8_HOST_T")) this->hthreads = std::max(0, atoi(e));
+    this->hcheck = getenv("INKLING2_V8_HOST_CHECK") != nullptr;
+    if (const char* e = getenv("INKLING2_V8_HROUTE")) this->hroute = atoi(e) != 0;
+    this->hrcheck = !this->hroute && getenv("INKLING2_V8_HRCHECK") != nullptr;
     // io layout
     size_t at = 0;
     this->PHV = at; at += 16 * 128;
@@ -177,6 +183,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     this->X8 = at = up(at); at += 9 * UNIT;
     this->NOPU = this->X8 + 8 * UNIT;
     this->RYV = at = up(at); at += 2 * UNIT;
+    this->HRT = at = up(at); at += 2 * UNIT;
     this->EYV = at = up(at); at += (size_t)2 * R_ROUNDS * 8 * 12 * 8 * YU * 4;
     this->CUV = at = up(at); at += (size_t)NB * D * 4;   // each row's pre-pass cu (rows 0 .. 6)
     this->DUMP = at = up(at); at += 4096;
@@ -218,6 +225,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
     ((int*)(io_ + this->R8H))[0] = OP_ROUTER8;
     ((int*)(io_ + this->X8))[0] = OP_EXPERT8;
     ((int*)(io_ + this->NOPU))[0] = OP_NOP;
+    { int* h = (int*)(io_ + this->HRT); h[0] = OP_TOPK8; h[1] = NB; h[2] = 1; }   // the host's routing tables at + 640
     // vw: per layer the router (hi + lo), the dense rows, the top-k header + bias
     this->vw = npu->create_bo_buffer<uint8_t>((size_t)NL * U_LAYER * UNIT);
     memset(this->vw.data(), 0, this->vw.size());
@@ -244,7 +252,7 @@ inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& x
             pack(b, 4, U_VC, [&](int r, float* d) { for (int c = 0; c < D; c++) d[c] = bf2f(L.v_conv_proj[(size_t)r * D + c]); });
         }
         int* th = (int*)(b + (size_t)U_TH * UNIT);
-        th[0] = OP_TOPK8; th[1] = NB;
+        th[0] = OP_TOPK8; th[1] = NB; th[2] = 0;   // word 2 = 0: the hub routes (1: the host's tables, HRT)
         memcpy(b + (size_t)U_TH * UNIT + X_OFF, L.expert_bias, 4 * NE);
     }
     this->vw.sync_to_device();
@@ -618,11 +626,8 @@ void inkling2_verify8::add_F(int j) {
     (void)I;
 }
 
-void inkling2_verify8::add_moe(int j) {
+void inkling2_verify8::add_moe(int j, bool experts) {
     const auto I = inkling2_fused::info(j);
-    const inkling2_fused::layer_src& Ls = this->F.src[I.il];
-    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
-    const uint64_t gu_a = wa + Ls.gate_up, dn_a = wa + Ls.down, io_a = this->io.bo().address() + 0x80000000ull;
     const npu_tiles HUB = get_tile(5, 0);
     npu_sequence* s = this->seq;
     const size_t RH = (size_t)16 * UNIT;
@@ -645,6 +650,17 @@ void inkling2_verify8::add_moe(int j) {
     s->npu_dma_memcpy_nd(1, 4, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)(lwv(I.il) + (size_t)U_TH * UNIT)}, {1, 1, 1, 640}, {0, 0, 0, 1});
     s->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(3), it_channel_1, {0, 0, 0, (uint32_t)this->RYV}, {1, 1, 1, (uint32_t)(2 * UNIT - 640)}, {0, 0, 0, 1});
     s->npu_dma_wait(IT[0], S2MM, it_channel_1);
+    if (experts) add_experts(j);
+}
+
+void inkling2_verify8::add_experts(int j) {
+    const auto I = inkling2_fused::info(j);
+    const inkling2_fused::layer_src& Ls = this->F.src[I.il];
+    const uint64_t wa = Ls.w->bo().address() + 0x80000000ull;
+    const uint64_t gu_a = wa + Ls.gate_up, dn_a = wa + Ls.down, io_a = this->io.bo().address() + 0x80000000ull;
+    const npu_tiles HUB = get_tile(5, 0);
+    npu_sequence* s = this->seq;
+    const int R = this->hc > 0 ? this->hr : this->R_ROUNDS;
     // the experts: rounds of 8 union slots (16 channels = 8 experts x 2 halves), the hub drives header + weights
     for (int col = 0; col < 8; col++)
         for (int b = 10; b < 16; b++)
@@ -660,8 +676,10 @@ void inkling2_verify8::add_moe(int j) {
     s->rtp_write(HUB, HUB_ARGS + 4 * 16, (uint32_t)x8);
     s->rtp_write(HUB, HUB_ARGS + 4 * 17, (uint32_t)(x8 >> 32));
     s->rtp_write(HUB, HUB_ARGS + 4 * 19, (uint32_t)(8 * UNIT));
+    s->rtp_write(HUB, HUB_ARGS + 4 * 20, (uint32_t)this->hc);
+    s->rtp_write(HUB, HUB_ARGS + 4 * 21, (uint32_t)R);
     static const int rr_cap = std::getenv("V8_RR") ? std::atoi(std::getenv("V8_RR")) : 99;   // debug: timing only
-    for (int rho = 0; rho < std::min(this->R_ROUNDS, rr_cap); rho++) {
+    for (int rho = 0; rho < std::min(R, rr_cap); rho++) {
         s->rtp_write(HUB, HUB_ARGS + 4 * 18, (uint32_t)rho);
         s->rtp_write(HUB, HUB_START_LOCK, 1);
         for (int c = 0; c < 16; c++) {
@@ -672,6 +690,16 @@ void inkling2_verify8::add_moe(int j) {
     }
 }
 
+// the host's routing (HRT, header word 2 = 1) through the hub-adjacent core into its copies after each row's block states, as
+// the hub's routing would land (the hub is not started: the expert rounds read the tables the core put in its tk)
+void inkling2_verify8::add_hcopy(int j) {
+    npu_sequence* s = this->seq;
+    const int Sn = tk_at(j + 1);
+    s->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(5), it_channel_1, {0, 0, 0, (uint32_t)((this->STV + (size_t)Sn * D * 4) / 4)}, {1, 1, NB, 288}, {0, 0, (uint32_t)(SR / 4), 1});
+    s->npu_dma_memcpy_nd(1, 0, MM2S, IT[0], npu_bd_id(2), it_channel_1, {0, 0, 0, (uint32_t)this->HRT}, {1, 1, 1, (uint32_t)(2 * UNIT)}, {0, 0, 0, 1});
+    s->npu_dma_wait(IT[0], S2MM, it_channel_1);
+}
+
 bool inkling2_verify8::submit(prep_t& pr, int stages) {
     const auto t1 = std::chrono::steady_clock::now();
     pr.run.start();
@@ -679,6 +707,7 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
         int nj, ns;
         if (next_seg(pr.j, pr.stages, nj, ns)) this->pend = prepare(nj, ns);   // overlaps the run
     }
+    if (stages == ST_EXP || stages == ST_HR) host_experts();   // the host's share of the experts while the rounds run
     const ert_cmd_state st = wait_run(pr.run, 8000);
     if (st != ERT_CMD_STATE_COMPLETED) return false;
     const auto t2 = std::chrono::steady_clock::now();
@@ -700,12 +729,19 @@ bool inkling2_verify8::submit(prep_t& pr, int stages) {
 bool inkling2_verify8::next_seg(int j, int stages, int& nj, int& ns) const {
     constexpr int NA = inkling2_fused::NAPP, MID = ST_PROJ | ST_ATTN | ST_OPROJ | ST_F;
     if (j >= NA) return false;
+    if (this->hroute) {
+        if (stages == ST_HR) stages = ST_MOE;   // then as after the MoE step
+        else if (stages & ST_F) { nj = j; ns = ST_HR; return true; }
+    } else {
+        if (this->hc > 0 && (stages & ST_MOE)) { nj = j; ns = ST_EXP; return true; }
+        if (stages == ST_EXP) stages = ST_MOE;
+    }
     if (inkling2_fused::info(j).pass > 0) {
         if (stages == ST_A) { nj = j; ns = MID; return true; }
         if (stages == MID) { nj = j; ns = ST_MOE; return true; }
     }
     nj = j + 1;
-    ns = nj >= NA ? ST_Z : inkling2_fused::info(nj).pass == 0 ? ST_ALL : ST_A;
+    ns = nj >= NA ? ST_Z : inkling2_fused::info(nj).pass == 0 ? (this->hroute ? ST_ALL & ~ST_MOE : ST_ALL) : ST_A;
     return true;
 }
 
@@ -759,6 +795,14 @@ inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
         if (stages & ST_F) want.push_back({this->XFV, (size_t)NB * XFS});
     }
     if (stages & ST_Z) want.push_back({this->XZV, (size_t)NB * D * 2});
+    if ((this->hroute || this->hrcheck) && j < inkling2_fused::NAPP && inkling2_fused::info(j).pass == 0 && (stages & ST_F))
+        want.push_back({this->R8H + X_OFF, (size_t)2 * 36864});   // the router's x (hi, lo) the F mix wrote
+    if (this->hrcheck && (stages & ST_MOE)) want.push_back({st(0) + (size_t)tk_at(j + 1) * D * 4, (size_t)3 * YU * 4});
+    if (!this->hroute && this->hc > 0 && (stages & ST_MOE)) {
+        // the host's share: the routing (row 0's top-k copy) and, on a first pass, the experts' x the F mix wrote
+        want.push_back({st(0) + (size_t)tk_at(j + 1) * D * 4, (size_t)3 * YU * 4});
+        if (inkling2_fused::info(j).pass == 0) want.push_back({this->X8 + X_OFF, (size_t)36864});
+    }
     auto acct = [&](int k) { this->mb_by[k] += (double)this->bacc / 1e6; this->bacc = 0; };
     this->bacc = 0;
     if (stages & ST_A) { add_A(j); acct(0); }
@@ -766,7 +810,9 @@ inkling2_verify8::prep_t inkling2_verify8::prepare(int j, int stages) {
     if (stages & ST_ATTN) { add_attn(j); acct(2); }
     if (stages & ST_OPROJ) { add_oproj(j); acct(3); }
     if (stages & ST_F) { add_F(j); acct(4); }
-    if (stages & ST_MOE) { add_moe(j); acct(5); }
+    if (stages & ST_MOE) { add_moe(j, this->hc == 0); acct(5); }
+    if (stages & ST_EXP) add_experts(j);
+    if (stages & ST_HR) { add_hcopy(j); add_experts(j); }
     if (stages & ST_Z) add_Z();
     this->seq->cmds2seq();
     const auto t1 = std::chrono::steady_clock::now();
@@ -832,10 +878,12 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
     const auto I = inkling2_fused::info(j);
     const layer_weights& L = this->F.w.layer[I.il];
     uint8_t* io_ = this->io.data();
+    if (this->hroute || this->hrcheck) this->hs.xr.resize((size_t)NB * D);
 #pragma omp parallel for schedule(static)
     for (int t = 0; t < NB; t++) {
         float y[D];
         control_norm((const float*)(io_ + this->XFV + (size_t)t * XFS), (const float*)(io_ + msg(t, I.il, 3)), L.ctrl[3], L.ffn_norm, y);
+        if (this->hroute || this->hrcheck) memcpy(this->hs.xr.data() + (size_t)t * D, y, (size_t)D * 4);
         for (int i = 0; i < 36; i++) {
             u16* h = (u16*)(io_ + this->R8H + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
             u16* l = (u16*)(io_ + this->R8H + X_OFF + 36864 + (size_t)i * 1024 + (size_t)t * 128);
@@ -852,7 +900,17 @@ void inkling2_verify8::host_ffn_ctrl(int j) {
 }
 
 bool inkling2_verify8::run_app(int j, int stages) {
-    if (j >= inkling2_fused::NAPP || inkling2_fused::info(j).pass == 0) return run_seg(j, stages);
+    if (j >= inkling2_fused::NAPP) return run_seg(j, stages);
+    if (inkling2_fused::info(j).pass == 0) {
+        if (this->hroute && (stages & ST_MOE)) {
+            if ((stages & ~ST_MOE) && !run_seg(j, stages & ~ST_MOE)) return false;
+            host_route(j);
+            return run_experts(j);
+        }
+        if (!run_seg(j, stages)) return false;
+        if (this->hrcheck && (stages & ST_MOE)) hroute_check(j);
+        return this->hc == 0 || !(stages & ST_MOE) || run_experts(j);
+    }
     // loop passes: host controllers between the mixes and the steps that read their outputs
     if (stages & ST_A) {
         if (!run_seg(j, ST_A)) return false;
@@ -869,7 +927,201 @@ bool inkling2_verify8::run_app(int j, int stages) {
             this->t_ctrl += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         }
     }
-    return !(stages & ST_MOE) || run_seg(j, ST_MOE);
+    if (!(stages & ST_MOE)) return true;
+    if (this->hroute) {
+        host_route(j);
+        return run_experts(j);
+    }
+    if (!run_seg(j, ST_MOE)) return false;
+    if (this->hrcheck) hroute_check(j);
+    return this->hc == 0 || run_experts(j);
+}
+
+// test: the host routing on the router x the NPU's routing used, against the NPU's ids / weights (row 0's copy)
+void inkling2_verify8::hroute_check(int j) {
+    const double tr = this->t_route;
+    host_route(j);
+    this->t_route = tr;
+    const uint8_t* io_ = this->io.data();
+    const size_t tk = st(0) + (size_t)tk_at(j + 1) * D * 4;
+    const int* ids = (const int*)(io_ + tk);
+    const float* wts = (const float*)(io_ + tk + YU * 4);
+    int mis = 0;
+    double wmax = 0;
+    for (int t = 0; t < NB; t++)
+        for (int q = 0; q < 8; q++) {
+            int f = -1;
+            for (int r = 0; r < 8; r++) if (ids[8 * t + r] == this->hs.ids[8 * t + q]) f = r;
+            if (f < 0) mis++;
+            else wmax = std::max(wmax, (double)std::fabs(wts[8 * t + f] - this->hs.wts[8 * t + q]));
+        }
+    fprintf(stderr, "hrcheck app %2d: ids differ %d/64, max |dw| %.2e (nu npu %d host %d)\n", j, mis, wmax, ids[64], this->hs.nt);
+}
+
+
+// ---- the host's share of a visit's experts
+
+// after the router + routing run of application j: the expert rounds (NPU) with the host's slots computed beside them, then
+// the host's y into its slots
+// the router (fp32) on the FFN input, sigmoid, top 8 on p + bias, w = p / sum * 8 (as moe()), the union in first-seen order
+// (more than 8 R_ROUNDS: the rest dropped, as the hub's routing) -> the tables at HRT + 640 ([ids 64][weights 64][union 64][nu][ovf])
+void inkling2_verify8::host_route(int j) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto I = inkling2_fused::info(j);
+    const layer_weights& L = this->F.w.layer[I.il];
+    hshare& H = this->hs;
+    uint8_t* io_ = this->io.data();
+    if (I.pass == 0) {
+        // the F mix's hi + lo
+        H.xr.resize((size_t)NB * D);
+        for (int t = 0; t < NB; t++)
+            for (int i = 0; i < 36; i++) {
+                const u16* h = (const u16*)(io_ + this->R8H + X_OFF + (size_t)i * 1024 + (size_t)t * 128);
+                const u16* l = (const u16*)(io_ + this->R8H + X_OFF + 36864 + (size_t)i * 1024 + (size_t)t * 128);
+                for (int c = 0; c < 64; c++) H.xr[(size_t)t * D + 64 * i + c] = bf2f(h[c]) + bf2f(l[c]);
+            }
+    }
+    static thread_local float lg[NB * NE];
+    const float* X = H.xr.data();
+    float* lgp = lg;
+#pragma omp parallel for schedule(static)
+    for (int e = 0; e < NE; e++) {
+        const float* w = L.router + (size_t)e * D;
+        for (int t = 0; t < NB; t++) {
+            const float* x = X + (size_t)t * D;
+            float a = 0;
+            for (int c = 0; c < D; c++) a += w[c] * x[c];
+            lgp[t * NE + e] = a;
+        }
+    }
+    H.nt = 0;
+    int ovf = 0;
+    for (int t = 0; t < NB; t++) {
+        float p[NE], key[NE];
+        int idx[NE];
+        for (int e = 0; e < NE; e++) {
+            p[e] = 1.0f / (1.0f + std::exp(-lg[t * NE + e]));
+            key[e] = p[e] + L.expert_bias[e];
+            idx[e] = e;
+        }
+        std::partial_sort(idx, idx + TOPK, idx + NE, [&](int a, int b) { return key[a] > key[b]; });
+        float sum = 0;
+        for (int q = 0; q < TOPK; q++) sum += p[idx[q]];
+        for (int q = 0; q < TOPK; q++) {
+            H.ids[8 * t + q] = idx[q];
+            H.wts[8 * t + q] = p[idx[q]] / (sum + 1e-20f) * ROUTE_SCALE;
+            bool f = false;
+            for (int u = 0; u < H.nt; u++) f |= H.uni[u] == idx[q];
+            if (!f && H.nt < 8 * this->R_ROUNDS) H.uni[H.nt++] = idx[q];
+            else if (!f) ovf = 1;
+        }
+    }
+    for (int u = H.nt; u < 64; u++) H.uni[u] = 0;
+    this->hovf += ovf;
+    int* tb = (int*)(io_ + this->HRT + 640);
+    memcpy(tb, H.ids, 64 * 4);
+    memcpy(tb + 64, H.wts, 64 * 4);
+    memcpy(tb + 128, H.uni, 64 * 4);
+    tb[192] = H.nt;
+    tb[193] = ovf;
+    sync_range(this->HRT + 640, 1024);
+    this->t_route += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool inkling2_verify8::run_experts(int j) {
+    const auto t0 = std::chrono::steady_clock::now();
+    hshare& H = this->hs;
+    const uint8_t* io_ = this->io.data();
+    const size_t tk = st(0) + (size_t)tk_at(j + 1) * D * 4;
+    const int* ids = this->hroute ? H.ids : (const int*)(io_ + tk);
+    const int* uni = this->hroute ? H.uni : (const int*)(io_ + tk + 2 * YU * 4);
+    const int nu = this->hroute ? H.nt : std::min(ids[64], 8 * this->R_ROUNDS);
+    const int k = this->hc > 0 ? std::min(nu > this->hc ? (nu - this->hc + 7) / 8 : 0, this->hr) : (nu + 7) / 8;
+    H.j = j;
+    H.k = k;
+    H.nu = nu;
+    H.slot.clear();
+    H.exp.clear();
+    H.cnt.clear();
+    H.row.clear();
+    for (int pass = 0; pass < 2; pass++) {
+        // pass 0 (check only): the NPU's slots, to compare; pass 1: the host's
+        if (pass == 0 && !this->hcheck) continue;
+        if (pass == 1) H.n0 = (int)H.slot.size();
+        for (int sl = pass ? 8 * k : 0; sl < (pass ? nu : 8 * k); sl++) {
+            int c = 0;
+            for (int t = 0; t < NB; t++)
+                for (int q = 0; q < 8; q++)
+                    if (ids[8 * t + q] == uni[sl]) { H.row.push_back(t); c++; }
+            H.slot.push_back(sl);
+            H.exp.push_back(uni[sl]);
+            H.cnt.push_back(c);
+        }
+    }
+    if (!this->hcheck) H.n0 = 0;
+    H.n = (int)H.slot.size();
+    const int M = (int)H.row.size();
+    if (H.X.size() < (size_t)M * D) H.X.resize((size_t)M * D);
+    if (H.Z.size() < (size_t)M * D) H.Z.resize((size_t)M * D);
+    // the experts' x: bf16 [chunk 36][row 8][64] after the header (== the router's hi)
+    const u16* xb = (const u16*)(io_ + (this->hroute ? this->R8H : this->X8) + X_OFF);
+    for (int r = 0; r < M; r++) {
+        float* x = H.X.data() + (size_t)r * D;
+        const int t = H.row[r];
+        for (int i = 0; i < 36; i++)
+            for (int c = 0; c < 64; c++) x[64 * i + c] = bf2f(xb[(size_t)i * 512 + (size_t)t * 64 + c]);
+    }
+    this->hk_sum += k;
+    this->hn_sum += H.n - H.n0;
+    this->hnu_sum += nu;
+    this->hvisits++;
+    this->t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!run_seg(j, this->hroute ? ST_HR : ST_EXP)) return false;
+    host_merge();
+    return true;
+}
+
+// in submit, while the expert rounds run
+void inkling2_verify8::host_experts() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const hshare& H = this->hs;
+    if (H.n > 0) inkling2_host::expert_rows(this->F.w.layer[inkling2_fused::info(H.j).il], H.n, H.exp.data(), H.cnt.data(), H.X.data(), this->hs.Z.data(), this->hthreads);
+    this->t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// after the rounds: the host's y into its slots (the NPU's NOP rounds wrote zeros there), layout as the S2MM of a channel:
+// (half, slot) -> [group 12][row 8][96]
+void inkling2_verify8::host_merge() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const hshare& H = this->hs;
+    uint8_t* io_ = this->io.data();
+    auto at = [&](int half, int sl) { return this->EYV + (size_t)(half * 8 * this->R_ROUNDS + sl) * 96 * YU * 4; };
+    if (H.n0 > 0) {
+        for (int i = 0; i < H.n0; i++)
+            for (int half = 0; half < 2; half++) this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)96 * YU * 4, at(half, H.slot[i]));
+    }
+    int r = 0;
+    for (int i = 0; i < H.n; i++) {
+        for (int c = 0; c < H.cnt[i]; c++, r++) {
+            const float* z = H.Z.data() + (size_t)r * D;
+            const int t = H.row[r];
+            for (int half = 0; half < 2; half++)
+                for (int g = 0; g < 12; g++) {
+                    float* y = (float*)(io_ + at(half, H.slot[i])) + ((size_t)g * 8 + t) * 96;
+                    const float* zz = z + half * 1152 + g * 96;
+                    if (i < H.n0) {
+                        for (int e = 0; e < 96; e++) {
+                            this->hck_max += (double)(y[e] - zz[e]) * (y[e] - zz[e]);
+                            this->hck_ref += (double)zz[e] * zz[e];
+                        }
+                    } else
+                        memcpy(y, zz, 96 * 4);
+                }
+        }
+    }
+    for (int i = H.n0; i < H.n; i++)
+        for (int half = 0; half < 2; half++) sync_range(at(half, H.slot[i]), (size_t)96 * YU * 4);
+    this->t_merge += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 
