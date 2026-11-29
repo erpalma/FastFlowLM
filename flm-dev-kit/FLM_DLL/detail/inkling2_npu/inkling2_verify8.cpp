@@ -582,7 +582,8 @@ void inkling2_verify8::add_moe(int j) {
     s->rtp_write(HUB, HUB_ARGS + 4 * 16, (uint32_t)x8);
     s->rtp_write(HUB, HUB_ARGS + 4 * 17, (uint32_t)(x8 >> 32));
     s->rtp_write(HUB, HUB_ARGS + 4 * 19, (uint32_t)(8 * UNIT));
-    for (int rho = 0; rho < this->R_ROUNDS; rho++) {
+    static const int rr_cap = std::getenv("V8_RR") ? std::atoi(std::getenv("V8_RR")) : 99;   // debug: timing only
+    for (int rho = 0; rho < std::min(this->R_ROUNDS, rr_cap); rho++) {
         s->rtp_write(HUB, HUB_ARGS + 4 * 18, (uint32_t)rho);
         s->rtp_write(HUB, HUB_START_LOCK, 1);
         for (int c = 0; c < 16; c++) {
