@@ -177,6 +177,44 @@ int main(int argc, char** argv) {
         if (argm != R) failures++;
     }
 
+    // RF: after rollback(k): forward() of the next tokens against the sequential forward()s from the same state (NPU decode noise class)
+    if (std::getenv("SPEC_RF")) {
+        for (int k : {1, 3, 5}) {
+            e.restore();
+            std::vector<std::vector<float>> seq;
+            for (int i = 0; i < R; i++) {
+                const auto l = e.forward(B[i]);
+                seq.emplace_back(VOCAB);
+                for (int c = 0; c < VOCAB; c++) seq.back()[c] = float(l[c]);
+            }
+            e.restore();
+            run_verify(e, B, P);
+            e.rollback(k);
+            for (int i = k; i < R; i++) {
+                const auto l = e.forward(B[i]);
+                double md = 0;
+                int a = 0, av = 0;
+                for (int c = 0; c < VOCAB; c++) {
+                    md = std::max(md, (double)std::fabs(float(l[c]) - seq[i][c]));
+                    if (float(l[c]) > float(l[a])) a = c;
+                    if (seq[i][c] > seq[i][av]) av = c;
+                }
+                std::printf("%s: RF rollback(%d) then forward row %d: max |logit diff| %.4g argmax %s\n", name.c_str(), k, i, md, a == av ? "equal" : "DIFFER");
+            }
+        }
+    }
+    // RC: the rows before a changed last token are bit-identical (rows do not depend on the later rows)
+    if (std::getenv("SPEC_RC")) {
+        for (int ch : {7, 5, 3}) {
+            e.restore();
+            int b2[R];
+            for (int i = 0; i < R; i++) b2[i] = B[i] + (i >= ch ? 11 : 0);
+            block_result r = run_verify(e, b2, P);
+            int first = -1;
+            for (int i = 0; i < ch && first < 0; i++) if (!rows_equal(r, i, v1, i, 1)) first = i;
+            std::printf("%s: RC tokens from row %d changed: rows before it bit-identical %s\n", name.c_str(), ch, first < 0 ? "ok" : ("DIFFER at row " + std::to_string(first)).c_str());
+        }
+    }
     // R3
     {
         e.restore();
@@ -189,6 +227,15 @@ int main(int argc, char** argv) {
         for (int i = R - 3; i < R; i++) f8[i] = B[i - (R - 3)];
         block_result r = run_verify(e, f8, P + 3);
         const bool ok = rows_equal(r, 0, v1, 3, R - 3);
+        if (!ok)
+            for (int i = 0; i < R - 3; i++) {
+                double md = 0, mt = 0;
+                const float* a = r.logits.data() + (size_t)i * VOCAB_PAD;
+                const float* b = v1.logits.data() + (size_t)(3 + i) * VOCAB_PAD;
+                for (int c = 0; c < VOCAB; c++) md = std::max(md, (double)std::fabs(a[c] - b[c]));
+                for (size_t c = 0; c < TAPROW; c++) mt = std::max(mt, (double)std::fabs(r.taps[(size_t)i * TAPROW + c] - v1.taps[(size_t)(3 + i) * TAPROW + c]));
+                std::printf("    row %d: max |logit diff| %.4g, max |tap diff| %.4g\n", i, md, mt);
+            }
         std::printf("%s: R3 rollback(3): taps kept/cut %s, overlapping rows bit-identical %s\n", name.c_str(), kept ? "ok" : "WRONG",
                     ok ? "ok" : "DIFFER");
         failures += !kept + !ok;

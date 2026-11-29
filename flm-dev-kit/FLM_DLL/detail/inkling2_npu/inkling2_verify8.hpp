@@ -64,6 +64,19 @@ public:
     std::vector<size_t> BSA, BSF;
     const uint8_t* io_data() const { return this->io.data(); }
     uint8_t* io_mut() { return this->io.data(); }
+    /// \brief make the fused engine's state that of the first `keep` rows (0 .. 8) of the last begin() .. run: the conv blocks of
+    ///        block[keep], the K / V convolution rings and the sliding-window records the rejected rows overwrote, the position
+    ///        p + keep. Callable again with a smaller keep until the next begin().
+    void commit(int keep);
+    /// \brief the taps of rows 0 .. n - 1 (after ST_Z): dst + t * stride = [4][D] fp32 (visits 5, 23, 41 and the final x)
+    void tap_rows(int n, float* dst, size_t stride) const;
+    /// \brief test: the K / V ring slots of rows 4 .. 7 on the device against the raw k / v kept from the projections (max |diff|)
+    void check_ring(double& dk, double& dv, double& rel);
+    /// \brief keep what commit() needs to undo rejected rows (snapshots of the K / V rings and window records, the rows' raw
+    ///        k / v)
+    bool track = true;
+    /// \brief the fused engine's io blocks on the host are current (set by commit; the owner clears it when the engine decodes)
+    bool mirror_ok = false;
     /// \brief true: every run brings the whole io back (tests); false: only the ranges the host reads (`want`)
     bool sync_full = true;
     void sync_all() { this->io.sync_from_device(); }
@@ -131,6 +144,14 @@ private:
     size_t hdr8(int ncb, int ng) const { return this->PHV + ((size_t)(ncb == 6 ? 6 : 0) + ng - 1) * 128; }
     static size_t pad8(size_t total) { return (total + 4735) / 4736 * 4736 - total; }
     void absmm(int col, int r, int bd, uint64_t a, int elem, const std::vector<uint32_t>& sizes, const std::vector<uint32_t>& strides);
+
+    void blk_bytes(int j, size_t& ca, size_t& cf) const;
+    void snapshot();
+    static constexpr size_t KVRAW = 4096;   // floats of a row's projection output kept per application (k, v raw)
+    std::vector<float> kvraw;               // [NAPP][NB][KVRAW]
+    std::vector<uint8_t> ring_snap;         // [NAPP][NKV][4096]: the K / V rings before the rows
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> swa_snap;   // (j, g, unit) -> the unit before the rows
+    std::vector<float> tapc;                // [3][NB][D]: the taps of visits 5, 23, 41
 
     inkling2_fused& F;
     npu_app_manager* mgr;

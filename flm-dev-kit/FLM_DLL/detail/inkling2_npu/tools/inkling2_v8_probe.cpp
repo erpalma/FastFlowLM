@@ -91,6 +91,18 @@ int main(int argc, char** argv) {
                           inkling2_verify8::ST_F, inkling2_verify8::ST_MOE};
     const char* name[6] = {"A", "proj", "attn", "oproj", "F", "moe"};
     bool ok = true;
+    struct grab_t { std::vector<float> a[8], f[8], pk[8], oy[8], xf[8]; };
+    std::vector<grab_t> g1(inkling2_fused::NAPP);
+    auto grab = [&](int j, grab_t& g) {
+        const uint8_t* io = V.io_data();
+        for (int t = 0; t < 8; t++) {
+            if (j > 0) g.a[t].assign((const float*)(io + V.a_cur(j, t)), (const float*)(io + V.a_cur(j, t)) + D);
+            g.f[t].assign((const float*)(io + V.f_cur(j, t)), (const float*)(io + V.f_cur(j, t)) + D);
+            g.pk[t].assign((const float*)(io + V.PYV + (size_t)t * V.PYS), (const float*)(io + V.PYV + (size_t)t * V.PYS) + 2048);
+            g.oy[t].assign((const float*)(io + V.OYV + (size_t)t * V.OYS), (const float*)(io + V.OYV + (size_t)t * V.OYS) + 2 * D);
+            g.xf[t].assign((const float*)(io + V.R8H + 128 + (size_t)t * 0), (const float*)(io + V.R8H + 128) + 1);
+        }
+    };
     for (int j = a0; j <= a1; j++) {
         const auto I = inkling2_fused::info(j);
         printf("app %2d (layer %2d slot %2d %s%s):", j, I.il, I.slot, I.glob ? "global" : "swa", I.starts ? ", starts" : "");
@@ -166,6 +178,7 @@ int main(int argc, char** argv) {
             }
         }
         printf(" | %.1f ms (moe %.2f)\n", ms, V.t_by[32] - moe0);
+        if (getenv("V8_R3")) grab(j, g1[j]);
         fflush(stdout);
     }
     if (a1 + 1 == inkling2_fused::NAPP && dz) {
@@ -217,6 +230,34 @@ int main(int argc, char** argv) {
         printf("\nlogits: argmax equal %d/8, KLD mean %.3e max %.3e, window %.2f ms (x tiles %.1f, dev %.1f, decode %.1f ms per run)\n", am_ok, kmean, kmax, best,
                1e3 * L.t_x / L.n, 1e3 * L.t_dev / L.n, 1e3 * L.t_dec / L.n);
         ok &= am_ok == 8;
+    }
+    if (getenv("V8_R3") && a1 + 1 == inkling2_fused::NAPP) {
+        // commit 3 rows, then the block rotated by 3: rows 0 .. 4 are the first block's rows 3 .. 7
+        int ids2[8];
+        for (int i = 0; i < 8; i++) ids2[i] = row_ids[(3 + i) % 8];
+        V.commit(3);
+        V.begin(ids2);
+        grab_t g2;
+        for (int j = 0; j < inkling2_fused::NAPP; j++) {
+            for (int k = 0; k < 6; k++) if (!V.run_app(j, order[k])) { printf("R3 RUN FAILED\n"); return 3; }
+            grab(j, g2);
+            auto md = [&](std::vector<float>* x, std::vector<float>* y, int n) {
+                double m = 0;
+                for (int t = 0; t < 5; t++) for (int i = 0; i < n; i++) m = std::max(m, (double)std::fabs(x[t][i] - y[t + 3][i]));
+                return m;
+            };
+            if (j >= 1 && j <= 2) for (int t = 0; t < 5; t++) {
+                double ma = 0, mf = 0, va = 0;
+                for (int i = 0; i < D; i++) { ma = std::max(ma, (double)std::fabs(g2.a[t][i] - g1[j].a[t + 3][i])); va = std::max(va, (double)std::fabs(g1[j].a[t + 3][i])); mf = std::max(mf, (double)std::fabs(g2.f[t][i] - g1[j].f[t + 3][i])); }
+                printf("   j%d row%d: a diff %.3g (|a|max %.3g) f diff %.3g\n", j, t, ma, va, mf);
+            }
+            printf("R3 visit %2d: a %.3g k/v %.3g oproj %.3g f %.3g\n", j, j ? md(g2.a, g1[j].a, D) : 0.0, md(g2.pk, g1[j].pk, 2048), md(g2.oy, g1[j].oy, 2 * D), md(g2.f, g1[j].f, D));
+        }
+    }
+    if (a1 + 1 == inkling2_fused::NAPP && (stages & inkling2_verify8::ST_PROJ)) {
+        double dk, dv, mx;
+        V.check_ring(dk, dv, mx);
+        printf("ring check (rows 4..7): max |k diff| %.3g, |v diff| %.3g (max |k| %.3g)\n", dk, dv, mx);
     }
     for (int b = 0; b < 128; b++)
         if (V.n_by[b]) printf("  steps %3d: %3d runs, %.3f ms/run\n", b, V.n_by[b], V.t_by[b] / V.n_by[b]);

@@ -28,7 +28,7 @@ constexpr int UNIT = 4736, X_OFF = 128, YU = 96;
 constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
 constexpr uint32_t HUB_ARGS = 0x8200, HUB_START_LOCK = 0x1F000 + 16 * 10;
 constexpr int OP_PROJ8 = 8, OP_NOP = 9, OP_EXPERT8 = 10, OP_ROUTER8 = 11, OP_TOPK8 = 12, OP_ATTN = 17, OP_MIX = 18;
-constexpr int NC = 9, OG = 24, ONC = 12, QS = 29, KPU = 8;
+constexpr int NC = 9, OG = 24, ONC = 12, QS = 29, KPU = 8, VOFF = 11 * YU;   // v starts at the projection output's unit 11
 constexpr size_t GB = (size_t)NC * 3 * UNIT;
 constexpr size_t A_LEN = 4 * UNIT - 128 - 3072, RB = 2 * UNIT, RING = 9 * UNIT, REC0 = 10 * UNIT;
 constexpr size_t LW = (size_t)353 * UNIT;   // inkling2_fused's per-layer stride in its argument 1 (unused: dense rows are ours)
@@ -283,12 +283,12 @@ void inkling2_verify8::begin(const int* ids) {
             }
         }
         // the committed blocks into blocks 0 .. 8 (conv taps, ring rows, residual / queries)
-        const mix_cfg Ac = is_c(j) ? inkling2_fused::cfg_C() : j > 0 ? inkling2_fused::cfg_A(j) : A, Fc = inkling2_fused::cfg_F(j);
-        const size_t na = inkling2_fused::mix_bb(Ac) - 0, nf = inkling2_fused::mix_bb(Fc);
-        (void)I;
-        const size_t ca = ((Ac.fl & 1) ? CB : 0) + ((Ac.fl & 2) ? RES : 0) + (size_t)Ac.nq * (1 + Ac.nn) * D * 4;
-        const size_t cf = ((Fc.fl & 1) ? CB : 0) + ((Fc.fl & 2) ? RES : 0) + (size_t)Fc.nq * (1 + Fc.nn) * D * 4;
-        (void)na; (void)nf;
+        size_t ca, cf;
+        blk_bytes(j, ca, cf);
+        if (!this->mirror_ok) {
+            this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, ca, this->F.BA[j]);
+            this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, cf, this->F.BF[j]);
+        }
         for (int t = 0; t < 9; t++) {
             memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], ca);
             memcpy(io_ + this->BF[j] + (size_t)t * this->BSF[j], fio + this->F.BF[j], cf);
@@ -302,6 +302,7 @@ void inkling2_verify8::begin(const int* ids) {
         }
         const mix_cfg Zc = inkling2_fused::cfg_Z();
         const size_t cz = CB + RES + (size_t)Zc.nq * (1 + Zc.nn) * D * 4;
+        if (!this->mirror_ok) this->F.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, cz, this->F.BA[j]);
         for (int t = 0; t < 9; t++) memcpy(io_ + this->BA[j] + (size_t)t * this->BSA[j], fio + this->F.BA[j], cz);
     }
     for (int k = 0; k < NPASS - 1; k++) {
@@ -315,6 +316,14 @@ void inkling2_verify8::begin(const int* ids) {
     }
     memcpy(io_ + this->BM, fio + this->F.BM, (size_t)cfg_M8().nq * D * 4);
     this->io.sync_to_device();
+    this->mirror_ok = true;
+    if (this->track) snapshot();
+}
+
+void inkling2_verify8::blk_bytes(int j, size_t& ca, size_t& cf) const {
+    const mix_cfg Ac = is_c(j) ? inkling2_fused::cfg_C() : j > 0 ? inkling2_fused::cfg_A(j) : cfg_A8(0, false), Fc = inkling2_fused::cfg_F(j);
+    ca = ((Ac.fl & 1) ? CB : 0) + ((Ac.fl & 2) ? RES : 0) + (size_t)Ac.nq * (1 + Ac.nn) * D * 4;
+    cf = ((Fc.fl & 1) ? CB : 0) + ((Fc.fl & 2) ? RES : 0) + (size_t)Fc.nq * (1 + Fc.nn) * D * 4;
 }
 
 // ---- command emission
@@ -661,7 +670,26 @@ bool inkling2_verify8::run_seg(int j, int stages) {
     if (stages & ST_F) add_F(j);
     if (stages & ST_MOE) add_moe(j);
     if (stages & ST_Z) add_Z();
-    return submit(stages);
+    if (!submit(stages)) return false;
+    if (j < inkling2_fused::NAPP && this->track && (stages & ST_PROJ)) {
+        // the rows' raw k / v (the K / V rings of a rolled-back row are rebuilt from them)
+        if (this->kvraw.empty()) this->kvraw.assign((size_t)inkling2_fused::NAPP * NB * KVRAW, 0.0f);
+        for (int t = 0; t < NB; t++) {
+            this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, KVRAW * 4, this->PYV + (size_t)t * PYS);
+            memcpy(&this->kvraw[((size_t)j * NB + t) * KVRAW], this->io.data() + this->PYV + (size_t)t * PYS, KVRAW * 4);
+        }
+    }
+    if (j < inkling2_fused::NAPP && (stages & ST_F)) {
+        const int ti = j == 4 ? 0 : j == 22 ? 1 : j == 40 ? 2 : -1;
+        if (ti >= 0) {
+            if (this->tapc.empty()) this->tapc.assign((size_t)3 * NB * D, 0.0f);
+            for (int t = 0; t < NB; t++) {
+                this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)D * 4, f_cur(j, t));
+                memcpy(&this->tapc[((size_t)ti * NB + t) * D], this->io.data() + f_cur(j, t), (size_t)D * 4);
+            }
+        }
+    }
+    return true;
 }
 
 // a loop pass's attention inputs, per row: the A mix's raw output(s) through the q / k / v controllers, then the norms
@@ -720,6 +748,149 @@ bool inkling2_verify8::run_app(int j, int stages) {
         if (stages & ST_F) host_ffn_ctrl(j);
     }
     return !(stages & ST_MOE) || run_seg(j, ST_MOE);
+}
+
+
+// ---- state handling: commit / rollback, taps
+
+void inkling2_verify8::tap_rows(int n, float* dst, size_t stride) const {
+    for (int t = 0; t < n; t++) {
+        float* d = dst + (size_t)t * stride;
+        for (int ti = 0; ti < 3; ti++) memcpy(d + (size_t)ti * D, &this->tapc[((size_t)ti * NB + t) * D], (size_t)D * 4);
+        const u16* x = (const u16*)(this->io.data() + this->XZV + (size_t)t * D * 2);
+        for (int c = 0; c < D; c++) d[(size_t)3 * D + c] = bf2f(x[c]);
+    }
+}
+
+void inkling2_verify8::check_ring(double& dk, double& dv, double& rel) {
+    dk = dv = rel = 0;
+    const int p0 = this->p;
+    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+        const auto I = inkling2_fused::info(j);
+        int arg;
+        size_t off, rs;
+        this->F.region(I.slot, arg, off, rs);
+        buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
+        for (int g = 0; g < NKV; g++) {
+            const size_t Rg = off + (size_t)g * rs;
+            bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, Rg + RING);
+            for (int q = p0 + 4; q < p0 + NB; q++) {
+                const float* sl = (const float*)(bo.data() + Rg + RING + (size_t)(q & 3) * 1024);
+                const float* r = &this->kvraw[((size_t)j * NB + (q - p0)) * KVRAW];
+                double sk = 0;
+                for (int c = 0; c < DH; c++) {
+                    dk = std::max(dk, (double)std::fabs(sl[c] - r[g * DH + c]));
+                    dv = std::max(dv, (double)std::fabs(sl[DH + c] - r[VOFF + g * DH + c]));
+                    sk = std::max(sk, (double)std::fabs(sl[c]));
+                }
+                rel = std::max(rel, sk);
+                if (std::getenv("V8_VSEARCH") && j == 0 && q == p0 + 5)
+                    for (size_t o = 0; o + DH <= KVRAW; o++)
+                        if (sl[DH] == r[o] && sl[DH + 1] == r[o + 1] && sl[DH + 77] == r[o + 77]) std::printf("v of g %d matches kvraw offset %zu\n", g, o);
+            }
+        }
+    }
+}
+
+namespace {
+inline uint64_t swa_key(int j, int g, int u) { return ((uint64_t)j << 40) | ((uint64_t)g << 32) | (uint32_t)u; }
+}
+
+// before the rows: the K / V rings (4 slots of 256 floats per head) and, once the window wraps, the records the rows overwrite
+void inkling2_verify8::snapshot() {
+    const int p0 = this->p;
+    this->ring_snap.resize((size_t)inkling2_fused::NAPP * NKV * 4096);
+    this->swa_snap.clear();
+    for (int j = 0; j < inkling2_fused::NAPP; j++) {
+        const auto I = inkling2_fused::info(j);
+        int arg;
+        size_t off, rs;
+        this->F.region(I.slot, arg, off, rs);
+        buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
+        for (int g = 0; g < NKV; g++) {
+            const size_t Rg = off + (size_t)g * rs;
+            bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, 4096, Rg + RING);
+            memcpy(&this->ring_snap[((size_t)j * NKV + g) * 4096], bo.data() + Rg + RING, 4096);
+            if (I.glob || p0 + NB <= SWA) continue;
+            for (int i = 0; i < NB; i++) {
+                if (p0 + i < SWA) continue;
+                const int u = ((p0 + i) % SWA) / KPU;
+                bool have = false;
+                for (const auto& e : this->swa_snap) have |= e.first == swa_key(j, g, u);
+                if (have) continue;
+                bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, UNIT, Rg + REC0 + (size_t)u * UNIT);
+                this->swa_snap.push_back({swa_key(j, g, u), std::vector<uint8_t>(bo.data() + Rg + REC0 + (size_t)u * UNIT, bo.data() + Rg + REC0 + (size_t)(u + 1) * UNIT)});
+            }
+        }
+    }
+}
+
+void inkling2_verify8::commit(int keep) {
+    keep = std::max(0, std::min(keep, NB));
+    const int p0 = this->p;
+    uint8_t* io_ = this->io.data();
+    uint8_t* fio = this->F.io.data();
+    for (int j = 0; j <= inkling2_fused::NAPP; j++) {
+        size_t ca, cf = 0;
+        if (j < inkling2_fused::NAPP) blk_bytes(j, ca, cf);
+        else {
+            const mix_cfg Zc = inkling2_fused::cfg_Z();
+            ca = CB + RES + (size_t)Zc.nq * (1 + Zc.nn) * D * 4;
+        }
+        const size_t a = this->BA[j] + (size_t)keep * this->BSA[j];
+        this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, ca, a);
+        memcpy(fio + this->F.BA[j], io_ + a, ca);
+        this->F.io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, ca, this->F.BA[j]);
+        if (cf) {
+            const size_t f = this->BF[j] + (size_t)keep * this->BSF[j];
+            this->io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, cf, f);
+            memcpy(fio + this->F.BF[j], io_ + f, cf);
+            this->F.io.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, cf, this->F.BF[j]);
+        }
+    }
+    if (keep < NB && this->track && !this->kvraw.empty()) {
+        for (int j = 0; j < inkling2_fused::NAPP; j++) {
+            const auto I = inkling2_fused::info(j);
+            int arg;
+            size_t off, rs;
+            this->F.region(I.slot, arg, off, rs);
+            buffer<uint8_t>& bo = arg == 1 ? this->F.wt : this->F.gl[arg - 2];
+            for (int g = 0; g < NKV; g++) {
+                const size_t Rg = off + (size_t)g * rs;
+                // ring slots of the positions the next token reads that a rejected row overwrote
+                for (int q = p0 + keep - 3; q < p0 + keep; q++) {
+                    if (q + 4 > p0 + NB - 1 || q < p0 - 4) continue;
+                    float slot[256];
+                    if (q >= p0) {
+                        const float* r = &this->kvraw[((size_t)j * NB + (q - p0)) * KVRAW];
+                        memcpy(slot, r + (size_t)g * DH, DH * 4);
+                        memcpy(slot + DH, r + VOFF + (size_t)g * DH, DH * 4);
+                    } else {
+                        memcpy(slot, &this->ring_snap[((size_t)j * NKV + g) * 4096 + (size_t)(q & 3) * 1024], 1024);
+                    }
+                    memcpy(bo.data() + Rg + RING + (size_t)(q & 3) * 1024, slot, 1024);
+                    bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, 1024, Rg + RING + (size_t)(q & 3) * 1024);
+                }
+                // sliding-window records of the rejected rows: back to what they overwrote
+                if (I.glob || p0 + NB <= SWA) continue;
+                for (int i = keep; i < NB; i++) {
+                    if (p0 + i < SWA) continue;
+                    const int r = (p0 + i) % SWA, u = r / KPU;
+                    const std::vector<uint8_t>* old = nullptr;
+                    for (const auto& e : this->swa_snap) if (e.first == swa_key(j, g, u)) old = &e.second;
+                    if (!old) continue;
+                    const size_t U = Rg + REC0 + (size_t)u * UNIT;
+                    bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, UNIT, U);
+                    uint8_t* d = bo.data() + U;
+                    for (int c8 = 0; c8 < 16; c8++) memcpy(d + c8 * 128 + (r % KPU) * 16, old->data() + c8 * 128 + (r % KPU) * 16, 16);
+                    memcpy(d + 2048 + (r % KPU) * 256, old->data() + 2048 + (r % KPU) * 256, 256);
+                    bo.bo().sync(XCL_BO_SYNC_BO_TO_DEVICE, UNIT, U);
+                }
+            }
+        }
+    }
+    this->F.pos = p0 + keep;
+    this->mirror_ok = true;
 }
 
 #endif   // !FLM_USE_HRX
