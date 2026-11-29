@@ -138,14 +138,29 @@ static __attribute__((noinline)) v16 tanh_f32(v16 x) {
     return fmul(num, r);
 }
 
-// h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 16; fp32, h rounded to bf16
-static void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
+struct pade { v16 num, den; };
+static __attribute__((noinline)) pade pade_nd(v16 x) {
+    x = aie::max(aie::min(x, 4.97f), -4.97f);
+    const v16 x2 = fmul(x, x);
+    pade r;
+    r.num = fmul(x, aie::add(fmul(x2, aie::add(fmul(x2, aie::add(x2, 378.0f)), 17325.0f)), 135135.0f));
+    r.den = aie::add(fmul(x2, aie::add(fmul(x2, aie::add(fmul(x2, 28.0f), 3150.0f)), 62370.0f)), 135135.0f);
+    return r;
+}
+// h[k] = situ(g[k], u[k]) = 50 tanh(g / 4) (1 + tanh(g / 2)) tanh(u / 25), n a multiple of 16; fp32, h rounded to bf16.
+// The three [7/6] Pade tanh (num / den, as tanh_f32) share one reciprocal: 1 + tanh = (den + num) / den, so
+// h = 50 num1 num3 (den2 + num2) / (den1 den2 den3) (the identity tanh(g / 2) from tanh(g / 4) costs accuracy: KLD x 4)
+static __attribute__((noinline)) void situ(bf16* __restrict h, const float* __restrict g, const float* __restrict u, int n) {
     AIE_LOOP_NO_UNROLL
     for (int k = 0; k < n; k += 16) {
         const v16 gv = aie::load_v<16>(g + k), uv = aie::load_v<16>(u + k);
-        const v16 t1 = tanh_f32(fmul(gv, 0.25f)), t2 = tanh_f32(fmul(gv, 0.5f)), t3 = tanh_f32(fmul(uv, 0.04f));
-        const v16 s = fmul(fmul(t1, t3), aie::add(t2, 1.0f));
-        aie::store_v(h + k, aie::mul(s, 50.0f).to_vector<bf16>());
+        const pade p1 = pade_nd(fmul(gv, 0.25f)), p2 = pade_nd(fmul(gv, 0.5f)), p3 = pade_nd(fmul(uv, 0.04f));
+        const v16 den = fmul(fmul(p1.den, p2.den), p3.den);
+        v16 r = aie::inv(den);
+        r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
+        r = fmul(r, aie::sub(aie::broadcast<float, 16>(2.0f), fmul(den, r)));
+        const v16 nn = fmul(fmul(p1.num, p3.num), aie::add(p2.den, p2.num));
+        aie::store_v(h + k, aie::mul(fmul(nn, r), 50.0f).to_vector<bf16>());
     }
 }
 
@@ -275,7 +290,6 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             float* const acc8 = (float*)(sc + E_ACC);
             bf16* const ss8 = (bf16*)(sc + E_HB);
             bf16* const hbf = (bf16*)(sc + E_HB);                  // h of a pair of groups [block 3][hp 4][r 8][token 8]
-            uint16_t* const tg = (uint16_t*)(sc + E_HB + 1536);    // one tile being built [token][k 8]
             uint8* const L = sc + E_L;
             uint8* const Lp = scp + E_L;
             float* const gsL = (float*)(sc + E_GS);                // [token][40 groups of 32 columns]
@@ -304,12 +318,14 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
                     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8*)(L + 72 * (72 * row + 12 * p)));
                     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xp((bfp16ebs8*)(Lp + 72 * (72 * row + 12 * p)));
                     for (int kt = 0; kt < 12; kt++) {
-                        for (int m = 0; m < 8; m++)
-                            for (int k = 0; k < 8; k++) {
-                                const int idx = 8 * kt + k, i = idx & 31;
-                                tg[8 * m + k] = hu[(idx >> 5) * 256 + 64 * (2 * (i >> 4) + (i & 1)) + 8 * ((i >> 1) & 7) + m];
-                            }
-                        const bfp_vec bv = to_bfp(aie::load_v<64>((const bf16*)tg));
+                        // tile kt = 8 rows k (8 contiguous tokens m each) transposed to [token][k]
+                        aie::vector<bf16, 64> tv;
+                        {
+                            const uint16_t* hb = hu + (kt >> 2) * 256 + 128 * ((kt >> 1) & 1) + 32 * (kt & 1);
+                            for (int k = 0; k < 8; k++)
+                                tv.insert(k, aie::load_v<8>((const bf16*)(hb + 64 * (k & 1) + 8 * (k >> 1))));
+                        }
+                        const bfp_vec bv = to_bfp(aie::transpose(tv, 8, 8));
                         xo << bv;
                         xp << bv;
                     }
