@@ -168,6 +168,7 @@ struct drafter::impl {
 
     /// \brief out[l] = sum_o (base[o] + dyn[l][o][c / G]) * x[l - o][c]; dyn [T][2][NG], base [2][D]; x row -1 is zero
     static void conv(const float* x, const float* dyn, const float* base, int T, float* out) {
+#pragma omp parallel for schedule(static)
         for (int l = 0; l < T; l++)
             for (int c = 0; c < D; c++) {
                 const int g = c / G;
@@ -413,6 +414,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     for (int l = 0; l < NL; l++) {
         const layer& L = s.L[l];
         // ---- attention
+#pragma omp parallel for schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.in_norm.data(), D);
         auto t0 = now();
         if (s.be) s.be->run(s.bid[l].adyn, x.data(), T, dyn.data(), 576);
@@ -511,6 +513,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
         impl::conv(y.data(), d1.data(), L.a_base.data() + 2 * D, T, xc.data());
         for (size_t i = 0; i < (size_t)T * D; i++) h[i] += xc[i];
         // ---- MLP
+#pragma omp parallel for schedule(static)
         for (int t = 0; t < T; t++) rms(&x[(size_t)t * D], &h[(size_t)t * D], L.post_norm.data(), D);
         t0 = now();
         if (s.be) s.be->run(s.bid[l].mdyn, x.data(), T, dyn.data(), 576);
@@ -533,6 +536,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             TM(mm(L.gate, xc.data(), T, g.data(), FF));
             TM(mm(L.up, xc.data(), T, u.data(), FF));
         }
+#pragma omp parallel for schedule(static)
         for (size_t i = 0; i < (size_t)T * FF; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
         if (s.be) TM(s.be->run(s.bid[l].down, g.data(), T, y.data(), D));
         else TM(mm(L.down, g.data(), T, y.data(), D));
@@ -541,12 +545,16 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     }
     s.ph.elem = std::chrono::duration<double>(clk::now() - t_start).count() - s.ph.mm - s.ph.dyn - s.ph.attn;
     const auto t_sel = now();
+#pragma omp parallel for schedule(static)
     for (int t = 0; t < T; t++) rms(&s.hn[(size_t)t * D], &h[(size_t)t * D], s.norm.data(), D);
 
     // ---- candidate selector: raw target logits of rows 1..7, top 16, then the predecessor x successor correction
-    std::vector<float> proj((size_t)T * RANK);
-    for (int t = 0; t < T; t++)
-        for (int r = 0; r < RANK; r++) proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
+    std::vector<float> proj((size_t)T * RANK);   // row 0 (the anchor) is not drafted
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < NDRAFT * RANK; i++) {
+        const int t = 1 + i / RANK, r = i % RANK;
+        proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
+    }
     const int NV = s.vids.empty() ? VOCAB : (int)s.vids.size();
     std::vector<float> logits((size_t)NDRAFT * NV);
     const auto t_lm = now();

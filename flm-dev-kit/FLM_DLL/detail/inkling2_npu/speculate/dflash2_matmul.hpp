@@ -34,7 +34,7 @@ public:
     void attn_flush() override;
     void attn_ctx(int layer, const float* Q, int T, float qscale, int a, int base, float* m, float* l, float* O) override;
     /// \brief per matrix (add() order): runs, device seconds, host prep seconds, bytes of weights streamed
-    struct matrix_stats { long long runs = 0; double dev = 0, prep = 0, bytes = 0; int N = 0, K = 0; };
+    struct matrix_stats { long long runs = 0; double dev = 0, prep = 0, bytes = 0; int N = 0, K = 0; double sync = 0; };   // sync: of dev, the output read-back
     matrix_stats stats(int id) const;
     void reset_stats();   //!< all counters (per matrix, totals, attention) to zero
     int matrices() const;

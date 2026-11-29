@@ -180,6 +180,12 @@ static int long_ctx(int argc, char** argv) {
     return bad ? 1 : 0;
 }
 
+// the pruned head re-quantized to q4_k (default; DFLASH2_HEAD_Q4K=0: bfp16)
+static bool head_q4k() {
+    const char* e = std::getenv("DFLASH2_HEAD_Q4K");
+    return !e || std::strcmp(e, "0") != 0;
+}
+
 static int spec(int argc, char** argv) {
     const std::string model_path = argv[2], pkg = argv[3];
     const int P = std::atoi(argv[5]);
@@ -236,41 +242,59 @@ static int spec(int argc, char** argv) {
             std::printf("pruned head: row decode vs lm_head max rel diff %.2e\n", e);
         }
         t = clk::now();
-        const bool hq = std::getenv("DFLASH2_HEAD_Q4K") != nullptr;   // the pruned head re-quantized to q4_k
+        const bool hq = head_q4k();
         dr.set_vocab(ids, row, hq);
         std::printf("pruned drafter head: %zu of %d rows (%s%s), %.2f s\n", ids.size(), VOCAB, vf, hq ? ", q4_k" : "", since(t));
     }
     auto npu = attach_npu(dr);
     std::printf("load %.2f s\n", since(t));
+    if (npu && std::getenv("DFLASH2_BENCH_SEQ")) {   // the draft's run order (adyn qkv o mdyn gu down per layer), back to back
+        std::vector<float> X((size_t)8 * 9216, 0.5f), Y((size_t)8 * 65536);
+        const char* nm[6] = {"qkv", "o", "gu", "down", "adyn", "mdyn"};
+        std::vector<double> ts[6];
+        for (int it = 0; it < 20; it++)
+            for (int l = 0; l < 5; l++)
+                for (int k : {4, 0, 1, 5, 2, 3}) {
+                    const int c = std::getenv("DFLASH2_SEQ_SAME") ? k : 6 * l + k;   // SAME: layer 0's copies only
+                    const auto t0 = clk::now();
+                    npu->run(c, X.data(), 8, Y.data(), 65536);
+                    ts[k].push_back(since(t0) * 1e3);
+                }
+        for (int k = 0; k < 6; k++) {
+            std::sort(ts[k].begin(), ts[k].end());
+            std::printf("bench_seq %-5s: min %.3f median %.3f ms\n", nm[k], ts[k][0], ts[k][ts[k].size() / 2]);
+        }
+    }
     if (npu && std::getenv("DFLASH2_BENCH")) {   // per-run latency of single matrices, back to back (min / median of 100)
-        std::vector<float> X((size_t)8 * 9216, 0.5f), Y((size_t)8 * 13824);
-        const char* nm[8] = {"qkv", "o", "gu", "down", "adyn", "mdyn", "fc", "kv"};
-        for (int ci = 0; ci < 8; ci++) {
-            const int c = ci < 6 ? ci : 24 + ci;   // ids 30 (fc), 31 (kv)
+        std::vector<float> X((size_t)8 * 9216, 0.5f), Y((size_t)8 * 65536);
+        const char* nm[9] = {"qkv", "o", "gu", "down", "adyn", "mdyn", "fc", "kv", "head"};
+        for (int ci = 0; ci < (npu->matrices() > 32 ? 9 : 8); ci++) {
+            const int c = ci < 6 ? ci : 24 + ci;   // ids 30 (fc), 31 (kv), 32 (pruned head)
             std::vector<double> ts;
             const int K = npu->stats(c).K;
             (void)K;
             const double gap = std::getenv("DFLASH2_GAP_US") ? std::atof(std::getenv("DFLASH2_GAP_US")) : 0.0;
             for (int i = 0; i < 100; i++) {
-                if (std::getenv("DFLASH2_THRASH")) {   // evict the caches: sweep 256 MB
-                    static std::vector<char> big(256u << 20, 1);
+                if (std::getenv("DFLASH2_THRASH")) {   // evict the caches: sweep 256 MB (DFLASH2_THRASH_MB), written (DFLASH2_THRASH_RO: read)
+                    static std::vector<char> big((size_t)(std::getenv("DFLASH2_THRASH_MB") ? std::atoi(std::getenv("DFLASH2_THRASH_MB")) : 256) << 20, 1);
+                    static const bool ro = std::getenv("DFLASH2_THRASH_RO") != nullptr;
                     long sum = 0;
 #pragma omp parallel for reduction(+ : sum)
-                    for (size_t j = 0; j < big.size(); j += 64) { sum += big[j]; big[j]++; }
+                    for (size_t j = 0; j < big.size(); j += 64) { sum += big[j]; if (!ro) big[j]++; }
                     if (sum == 42) std::printf(" ");
                 }
                 if (gap > 0) { const auto tg = clk::now(); while (since(tg) * 1e6 < gap) {} }   // host work between the runs
                 // DFLASH2_ROT: rotate over the 5 layers' copies (weights no longer cache-resident, as in a cycle)
                 const int cr = (ci < 6 && std::getenv("DFLASH2_ROT")) ? c + 6 * (i % 5) : c;
                 const auto t0 = clk::now();
-                npu->run(cr, X.data(), 8, Y.data(), 13824);
+                npu->run(cr, X.data(), 8, Y.data(), 65536);
                 ts.push_back(since(t0) * 1e3);
             }
             const double first = ts[0];
             std::sort(ts.begin(), ts.end());
             const auto st = npu->stats(c);
             std::printf("bench %-5s first run %.3f ms\n", nm[ci], first);
-            std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run)\n", nm[ci], ts[0], ts[50], st.bytes / st.runs / 1e6);
+            std::printf("bench %-5s: min %.3f median %.3f ms (%.1f MB/run, read-back %.3f ms/run)\n", nm[ci], ts[0], ts[50], st.bytes / st.runs / 1e6, st.sync / st.runs * 1e3);
         }
     }
     if (npu) npu->reset_stats();   // the one-cycle table counts the speculation's runs only
@@ -428,7 +452,7 @@ static int spec(int argc, char** argv) {
         if (npu->matrices() > 6 * NLAY + 2) {   // the drafter's pruned head (the last matrix)
             const auto v = npu->stats(6 * NLAY + 2);
             static char nm[64];
-            std::snprintf(nm, sizeof nm, "pruned lm_head (%dx2304 %s)", v.N, std::getenv("DFLASH2_HEAD_Q4K") ? "q4_k" : "bfp16");
+            std::snprintf(nm, sizeof nm, "pruned lm_head (%dx2304 %s)", v.N, head_q4k() ? "q4_k" : "bfp16");
             rows.push_back({nm, v.dev * 1e3 / nc, v.bytes / 1e6 / nc, (double)v.runs / nc});
         }
         double tot_dev = 0;
