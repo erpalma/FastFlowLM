@@ -1,7 +1,8 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 #
-# Inkling-2-Mini decode overlay. make kernel | bitstream | host
+# Inkling-2-Mini DFlash2 drafter overlay (dflash2.xclbin of Inkling-2-Mini-NPU2; built as build/xclbins/verify.xclbin): the
+# decode overlay's stream cores running the drafter's matrix products and context attention. make kernel | bitstream | host
 
 include makefiles/common.mk
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))

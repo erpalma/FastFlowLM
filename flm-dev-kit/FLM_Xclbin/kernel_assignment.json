@@ -691,6 +691,7 @@
       "folder": "Inkling-2-Mini-NPU2",
       "kernels": {
         "decode.xclbin": "xclbins-Inkling2_decode_switches",
+        "dflash2.xclbin": "xclbins-Inkling2_dflash2_layer",
         "inkling2.switches": "xclbins-Inkling2_switches",
         "inkling2_decode.switches": "xclbins-Inkling2_decode_switches",
         "mm_rtm2_glu.xclbin": "xclbins-Inkling2_prefill_moe",

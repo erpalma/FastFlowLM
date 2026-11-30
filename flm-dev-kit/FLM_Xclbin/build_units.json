@@ -353,6 +353,12 @@
         "xclbins-Inkling2_decode_switches"
       ]
     },
+    "Inkling2/dflash2_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_dflash2_layer"
+      ]
+    },
     "Inkling2/lm_head8": {
       "model_types": [],
       "artifacts": [
