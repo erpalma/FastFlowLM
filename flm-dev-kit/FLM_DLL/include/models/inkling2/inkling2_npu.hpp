@@ -91,6 +91,35 @@ public:
     int checkpoint() override;
     int restore() override;
 
+    // ---- speculation (DFlash2 drafter): verify of a block of VERIFY_ROWS tokens ------------------------------------------
+    /// \brief rows of one verify: the anchor token plus 7 drafted ones (the drafter's block); fixed, so that batched
+    ///        kernels can be built for exactly this many rows
+    static constexpr int VERIFY_ROWS = 8;
+    /// \brief taps per position: the hidden states at layer visits 5, 23, 41 (what the visit reads) and 48 (after the
+    ///        final mix and norm), visits counted over the 48 layer applications (layers 6-17 three times)
+    static constexpr int NUM_TAPS = 4;
+    static constexpr int TAP_DIM = 2304;
+
+    /// \brief keep the taps of the latest `window` positions of everything run from now on (prompt, verify): 0 switches
+    ///        them off. Call before prefill(). Tokens run by forward() leave no taps (a gap the next verify tolerates,
+    ///        read_taps() refuses it)
+    void enable_taps(int window);
+
+    /// \brief run VERIFY_ROWS tokens as the next positions and keep their state; the result is equal to VERIFY_ROWS
+    ///        forward() calls
+    /// \param ids    the tokens: ids[0] is the one the context's last accepted position produced, ids[1..7] the draft
+    /// \param logits [VERIFY_ROWS][vocab_size()] floats: row i = logits after ids[i] (VOCAB_PAD - VOCAB tail = -1e30)
+    /// \note The state before the block is kept for rollback() until the next verify / forward / prefill.
+    void verify(const int* ids, float* logits);
+
+    /// \brief cut the last verify() back to its first `keep` tokens (0..VERIFY_ROWS): the position, convolution
+    ///        states, K/V rows and taps are exactly those of never having run the others
+    void rollback(int keep);
+
+    /// \brief copy the taps of positions [pos, pos + n) to dst ([n][NUM_TAPS][TAP_DIM] floats)
+    /// \return false if any of them is not kept
+    bool read_taps(int pos, int n, float* dst);
+
     /// \brief the placeholder token the prompt repeats once per image cell
     static constexpr int image_token_id = 200054;
 

@@ -71,6 +71,12 @@ std::unique_ptr<hybrid_engine_state> inkling2_npu::Impl::new_state() {
 }
 
 void inkling2_npu::Impl::make_fused() {
+#if !defined(FLM_USE_HRX)
+    this->lmh8.reset();
+    this->v8.reset();
+    this->v8_tried = false;
+    this->v8_active = false;
+#endif
     this->fused.reset();
     this->on_device = false;
     this->dev_ids.clear();
@@ -116,6 +122,7 @@ void inkling2_npu::Impl::sync_host() {
 
 #if !defined(FLM_USE_HRX)
 void inkling2_npu::Impl::decode_npu(int id) {
+    if (this->v8) this->v8->mirror_ok = false;
     if (!this->on_device) {
         this->fused->load_state(this->model);
         this->on_device = true;
@@ -145,6 +152,131 @@ void inkling2_npu::Impl::decode_npu(int id) {
     }
     this->fused->end_token();
     this->dev_ids.push_back(id);
+}
+
+void inkling2_npu::Impl::make_v8() {
+    this->v8_tried = true;
+    const char* on = std::getenv("INKLING2_NPU_VERIFY");
+    if (!this->fused || (on && std::strcmp(on, "0") == 0)) return;
+    const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+    const std::string xb = utils::path_join(dir, "verify.xclbin"), sw = utils::path_join(dir, "inkling2_verify.switches");
+    if (!std::filesystem::exists(xb) || !std::filesystem::exists(sw)) return;
+    try {
+        this->v8 = std::make_unique<inkling2_verify8>(this->npu, xb, *this->fused);
+        this->v8->sync_full = false;
+        this->lmh8 = std::make_unique<inkling2_lmh8>(this->npu, xb, sw, this->model.w().lm_head);
+        header_print("inkling2", "verify of " << VERIFY_ROWS << " tokens on the NPU (" << xb << ")");
+    } catch (const std::exception& e) {
+        header_print_r("FLM", std::string("inkling2: verify on the host (") + e.what() + ")");
+        this->lmh8.reset();
+        this->v8.reset();
+    }
+}
+
+bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
+    if (!this->v8_tried) this->make_v8();
+    if (!this->v8 || !this->fused) return false;
+    if (!this->on_device) {
+        this->fused->load_state(this->model);
+        this->on_device = true;
+        this->dev_ids.clear();
+        this->v8->mirror_ok = false;
+    }
+    const int p0 = this->fused->position();
+    bool ok = true;
+    const bool tm = std::getenv("INKLING2_V8_TIME") != nullptr;
+    auto now = [] { return std::chrono::steady_clock::now(); };
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto T0 = now();
+    const double r0 = this->v8->t_run, s0 = this->v8->t_seq, c0 = this->v8->t_create, y0 = this->v8->t_sync;
+    const int n0 = this->v8->n_run;
+    const double k0 = this->v8->t_ctrl, q0 = this->v8->t_post, d0 = this->lmh8->t_dec, bc0 = this->v8->t_bcopy, bs0 = this->v8->t_bsync;
+    const double h0 = this->v8->t_host, m0 = this->v8->t_merge, rt0 = this->v8->t_route;
+    const int ho0 = this->v8->hovf, hk0 = this->v8->hk_sum, hn0 = this->v8->hn_sum, hu0 = this->v8->hnu_sum, hv0 = this->v8->hvisits;
+    std::vector<double> tb0(this->v8->t_by, this->v8->t_by + 512);
+    std::vector<int> nb0(this->v8->n_by, this->v8->n_by + 512);
+    this->v8->begin(ids);
+    this->v8->chain = true;
+    const auto T1 = now();
+    for (int j = 0; ok && j < inkling2_fused::NAPP; j++) ok = this->v8->run_app(j, inkling2_verify8::ST_ALL);
+    ok = ok && this->v8->run_app(inkling2_fused::NAPP, inkling2_verify8::ST_Z);
+    this->v8->chain = false;
+    if (!ok) {
+        // the device is suspect: the host replays the device's tokens; verify and decode continue on the host
+        header_print_r("FLM", "inkling2: an NPU verify run did not complete; verify and decode continue on the host");
+        this->lmh8.reset();
+        this->v8.reset();
+        this->v8_active = false;
+        this->fused.reset();
+        this->on_device = false;
+        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+        this->dev_ids.clear();
+        return false;
+    }
+    const auto T2 = now();
+    this->lmh8->start((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, D);
+    // the commit (host copies of the verify's blocks into the decode state) while the lm_head window runs: its BOs are not
+    // the window's
+    const auto Tc0 = now();
+    this->v8->commit(VERIFY_ROWS);
+    const auto Tc1 = now();
+    this->lmh8->finish(logits, VOCAB_PAD);
+    for (int t = 0; t < VERIFY_ROWS; t++)
+        for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
+    const auto T3 = now();
+    if (this->taps.on()) {
+        std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);
+        this->v8->tap_rows(VERIFY_ROWS, tp.data(), (size_t)NTAP * D);
+        this->taps.begin(p0);
+        for (int t = 0; t < VERIFY_ROWS; t++) std::memcpy(this->taps.row(p0 + t), tp.data() + (size_t)t * NTAP * D, sizeof(float) * NTAP * D);
+        this->taps.end(p0 + VERIFY_ROWS);
+    }
+    // a foreign CPU load or a tight power limit lowers the NPU clocks under the verify (measured: a one-thread memory stream
+    // costs the verify +25% and the A runs +24%). The A runs carry no attention and no host share, so their time depends on
+    // neither the context nor the routing: their running mean against the calibrated quiet time (Strix Halo, Performance
+    // mode; INKLING2_V8_A_REF overrides, ms) is the signal. The first verify (cold) is not counted.
+    if (const int na = this->v8->n_by[inkling2_verify8::ST_A] - nb0[inkling2_verify8::ST_A]) {
+        static const double a_ref = std::getenv("INKLING2_V8_A_REF") ? std::atof(std::getenv("INKLING2_V8_A_REF")) : 0.50;
+        const double a = (this->v8->t_by[inkling2_verify8::ST_A] - tb0[inkling2_verify8::ST_A]) / na;
+        if (this->a_seen++ == 1) this->a_mean = a;
+        else if (this->a_seen > 1) this->a_mean += (a - this->a_mean) / 8;
+        if (!this->a_warned && this->a_seen > 8 && a_ref > 0 && this->a_mean > 1.2 * a_ref) {
+            header_print_r("FLM", "inkling2: the NPU verify runs " << (int)std::lround(100 * (this->a_mean / a_ref - 1))
+                                  << "% slower than calibrated: other CPU load or the power limit is lowering the NPU clock, "
+                                     "speculative decoding slows down accordingly");
+            this->a_warned = true;
+        } else if (this->a_warned && this->a_mean < 1.1 * a_ref)
+            this->a_warned = false;
+    }
+    if (tm) {
+        const auto T5 = now();
+        std::fprintf(stderr, "v8 time: begin %.1f (copy %.1f, sync %.1f) apps %.1f (device %.1f, build %.1f, create %.1f, sync %.1f, ctrl %.1f, post %.1f, %d runs) lmh8 %.1f (commit %.1f, y decode %.1f inside) taps %.1f total %.1f ms\n",
+                     ms(T0, T1), this->v8->t_bcopy - bc0, this->v8->t_bsync - bs0, ms(T1, T2), this->v8->t_run - r0, this->v8->t_seq - s0, this->v8->t_create - c0, this->v8->t_sync - y0, this->v8->t_ctrl - k0, this->v8->t_post - q0,
+                     this->v8->n_run - n0, ms(T2, T3), ms(Tc0, Tc1), 1e3 * (this->lmh8->t_dec - d0), ms(T3, T5), ms(T0, T5));
+        if (const int hv = this->v8->hvisits - hv0)
+            std::fprintf(stderr, "v8 host share: route %.1f host %.1f merge %.1f ms (overflow %d), per visit nu %.1f npu rounds %.2f host experts %.1f%s\n", this->v8->t_route - rt0, this->v8->t_host - h0, this->v8->t_merge - m0, this->v8->hovf - ho0,
+                         (double)(this->v8->hnu_sum - hu0) / hv, (double)(this->v8->hk_sum - hk0) / hv, (double)(this->v8->hn_sum - hn0) / hv,
+                         this->v8->hcheck ? (" check rms(npu - host) / rms(host) " + std::to_string(std::sqrt(this->v8->hck_max / (this->v8->hck_ref + 1e-30)))).c_str() : "");
+        // per run kind (stage mask): runs x ms per run (start .. completion), and the share of the run time
+        static const char* const SN[] = {"A", "PROJ", "ATTN", "OPROJ", "F", "MOE", "Z", "EXP", "HR"};
+        std::string by;
+        double tot = 0;
+        for (int b = 0; b < 512; b++) tot += this->v8->t_by[b] - tb0[b];
+        for (int b = 0; b < 512; b++)
+            if (const int n = this->v8->n_by[b] - nb0[b]) {
+                std::string nm;
+                for (int k = 0; k < 9; k++)
+                    if (b >> k & 1) nm += (nm.empty() ? "" : "|") + std::string(SN[k]);
+                char t[96];
+                std::snprintf(t, sizeof t, " [%s: %d x %.3f = %.1f%%]", nm.c_str(), n, (this->v8->t_by[b] - tb0[b]) / n, 100 * (this->v8->t_by[b] - tb0[b]) / (tot + 1e-30));
+                by += t;
+            }
+        std::fprintf(stderr, "v8 runs:%s\n", by.c_str());
+    }
+    this->dev_ids.insert(this->dev_ids.end(), ids, ids + VERIFY_ROWS);
+    this->verify_base = p0;
+    this->v8_active = true;
+    return true;
 }
 #endif   // !FLM_USE_HRX
 
@@ -308,8 +440,67 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
     this->clear_context();
 }
 
+void inkling2_npu::enable_taps(int window) {
+    Impl* d = this->_impl;
+    d->taps.resize(std::max(0, window));
+    d->model.set_tap_sink(window > 0 ? &d->taps : nullptr);
+}
+
+void inkling2_npu::verify(const int* ids, float* logits) {
+    Impl* d = this->_impl;
+    d->compute.call([d, ids, logits] {
+#if !defined(FLM_USE_HRX)
+        d->v8_active = false;
+        if (d->verify_npu(ids, logits)) return;
+#endif
+        // the host model runs the block (the fused decode keeps no per-layer states to tap or to snapshot)
+        d->sync_host();
+        const size_t cf = d->model.conv_floats();
+        d->verify_conv.resize(cf * (VERIFY_ROWS + 1));
+        d->verify_base = d->model.position();
+        for (int i = 0; i < VERIFY_ROWS; i++) {
+            d->model.save_conv(d->verify_conv.data() + cf * i);
+            d->model.run(ids + i, 1, logits + (size_t)i * VOCAB_PAD);
+            for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)i * VOCAB_PAD + c] = -1e30f;
+        }
+        d->model.save_conv(d->verify_conv.data() + cf * VERIFY_ROWS);
+    });
+}
+
+void inkling2_npu::rollback(int keep) {
+    Impl* d = this->_impl;
+    if (d->verify_base < 0) throw std::runtime_error("inkling2: rollback without a verify");
+    keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
+    d->compute.call([d, keep] {
+#if !defined(FLM_USE_HRX)
+        if (d->v8_active && d->v8) {
+            d->v8->commit(keep);
+            d->dev_ids.resize(d->dev_ids.size() - VERIFY_ROWS + keep);
+            d->taps.truncate(d->verify_base + keep);
+            d->verify_base = -1;
+            d->v8_active = false;
+            return;
+        }
+#endif
+        d->sync_host();
+        d->model.load_conv(d->verify_conv.data() + d->model.conv_floats() * keep);
+        d->model.set_position(d->verify_base + keep);
+        d->taps.truncate(d->verify_base + keep);
+        d->verify_base = -1;
+    });
+}
+
+bool inkling2_npu::read_taps(int pos, int n, float* dst) {
+    Impl* d = this->_impl;
+    if (!d->taps.has(pos, n)) return false;
+    for (int i = 0; i < n; i++)
+        std::memcpy(dst + (size_t)i * NUM_TAPS * TAP_DIM, d->taps.row(pos + i), sizeof(float) * NUM_TAPS * TAP_DIM);
+    return true;
+}
+
 buffer<bf16> inkling2_npu::forward(int ids) {
     Impl* d = this->_impl;
+    d->verify_base = -1;
     d->compute.call([d, ids] {
 #if !defined(FLM_USE_HRX)
         if (d->fused) d->decode_npu(ids);
@@ -335,6 +526,7 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
     Impl* d = this->_impl;
     // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
     inkling2_array_lock array(d->prefill && d->prefill->switched());
+    d->verify_base = -1;
     d->compute.call([d, &ids, images] {
         d->sync_host();
         if (!images) {

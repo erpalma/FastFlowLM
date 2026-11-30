@@ -353,6 +353,12 @@
         "xclbins-Inkling2_decode_switches"
       ]
     },
+    "Inkling2/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_lm_head8"
+      ]
+    },
     "Inkling2/lm_head": {
       "model_types": [],
       "artifacts": [
@@ -375,6 +381,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Inkling2_switches"
+      ]
+    },
+    "Inkling2/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_layer"
+      ]
+    },
+    "Inkling2/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Inkling2_verify_switches"
       ]
     },
     "LiquidAI/conv1d": {

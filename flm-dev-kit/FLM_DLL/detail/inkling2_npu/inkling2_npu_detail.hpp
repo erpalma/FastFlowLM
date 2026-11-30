@@ -15,7 +15,9 @@
 #include "models/inkling2/inkling2_npu.hpp"
 #include "inkling2_fused.hpp"
 #include "inkling2_host.hpp"
+#include "inkling2_lmh8.hpp"
 #include "inkling2_prefill.hpp"
+#include "inkling2_verify8.hpp"
 #include "inkling2_vision.hpp"
 
 /// \brief one persistent thread that runs the host model's compute.
@@ -99,6 +101,20 @@ struct inkling2_npu::Impl {
     std::unique_ptr<inkling2_vision::tower> vision;
     bool vision_npu_tried = false;
 
+    // speculation: the drafter's taps, and the convolution states before each token of the last verify
+    inkling2_host::tap_sink taps;
+    std::vector<float> verify_conv;   // [VERIFY_ROWS + 1][conv_floats]: state before token i; [VERIFY_ROWS] = after all
+    int verify_base = -1;             // position before that verify (-1: none to roll back)
+    // the batched verifier on the NPU (built at the first verify; null: verify on the host, one token at a time)
+    std::unique_ptr<inkling2_verify8> v8;
+    std::unique_ptr<inkling2_lmh8> lmh8;
+    bool v8_tried = false;
+    bool v8_active = false;           // the last verify ran on the NPU: rollback() commits `keep` rows there
+    // the slow-verify warning: running mean of the verify's A-run time against the calibrated quiet time (see verify())
+    double a_mean = 0;
+    int a_seen = 0;
+    bool a_warned = false;
+
     std::unique_ptr<hybrid_engine_state> legacy_checkpoint;
     compute_thread compute;   // runs model.run(); see compute_thread
 
@@ -117,6 +133,9 @@ struct inkling2_npu::Impl {
     bool state_fits(const hybrid_engine_state& st) const;
     /// \brief one decode token on the NPU (host fallback if a run fails): logits_f32
     void decode_npu(int id);
+    /// \brief the batched verify on the NPU (false: not available / a run failed, nothing changed: the host verifies)
+    bool verify_npu(const int* ids, float* logits);
+    void make_v8();
     /// \brief the device's tokens back into the host model (call before the host model is read or changed)
     void sync_host();
     /// \brief (re)create the NPU decode for MAX_L (needs the prefill's weight buffers); INKLING2_NPU_DECODE=0, or a

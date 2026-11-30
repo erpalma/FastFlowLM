@@ -113,10 +113,25 @@ harness: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_host_run tools/inkling2_host_run.cpp inkling2_host.cpp
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_spec_run tools/inkling2_spec_run.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
 # tools/inkling2_fused_probe.cpp: NPU decode (inkling2_fused) step by step against the host decode trace
 fprobe: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2fprobe tools/inkling2_fused_probe.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
+# tools/inkling2_v8_probe.cpp: the NPU batched verifier (inkling2_verify8) against the host decode trace, row by row
+v8probe: all
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2v8probe tools/inkling2_v8_probe.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
+# tools/inkling2_lmh8_window.cpp: the 8-token lm_head as a guest of the verify overlay (warm switches), synthetic weights
+lmh8win: all
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2lmh8win tools/inkling2_lmh8_window.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
@@ -125,6 +140,11 @@ lmprobe: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/i2lmprobe tools/inkling2_lm_head_probe.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+
+# tools/inkling2_caps_test.cpp: the verify kernel capability detection (inkling2_caps.hpp), host only; optional FILE=EXPECTED args
+capstest: directories
+	$(CXX) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -o $(BIN_DIR)/i2capstest tools/inkling2_caps_test.cpp
+	$(BIN_DIR)/i2capstest
 
 # tools/inkling2_vision_run.cpp: the image tower against the HF goldens (host path)
 vprobe: directories
@@ -138,7 +158,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories harness probe fprobe lmprobe vprobe
+.PHONY: all clean directories harness probe fprobe v8probe lmprobe vprobe
 
 else
 
