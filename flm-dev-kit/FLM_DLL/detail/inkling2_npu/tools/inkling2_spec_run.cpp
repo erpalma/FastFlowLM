@@ -154,25 +154,97 @@ int main(int argc, char** argv) {
     {
         double maxd = 0;
         int exact = 0, argm = 0;
+        // SPEC_DUMP: OUT_DIR/NAME.v_ver.bin and NAME.v_fwd.bin, [8][VOCAB] fp32 (the verify rows, the forward() rows)
+        const bool dump = std::getenv("SPEC_DUMP");
+        std::vector<float> dv, df;
+        // SPEC_SAVE7: NAME.s7.{fixed,kv}.bin, the state after the first R - 1 forward() calls (K/V rows from P);
+        // SPEC_LOAD7=PREFIX: put that state (PREFIX.{fixed,kv}.bin) in place, run only the last forward(), NAME.x7.bin
+        auto save_st = [&](const std::string& pre) {
+            hybrid_engine_state st(0, 0);
+            e.read_state(st, P);
+            std::ofstream(pre + ".fixed.bin", std::ios::binary)
+                .write(reinterpret_cast<const char*>(st.state[0].data()), st.state[0].size() * sizeof(bf16));
+            std::ofstream kv(pre + ".kv.bin", std::ios::binary);
+            for (size_t j = 0; j < st.kv_k.size(); j++) {
+                kv.write(reinterpret_cast<const char*>(st.kv_k[j].data()), st.kv_k[j].size() * sizeof(bf16));
+                kv.write(reinterpret_cast<const char*>(st.kv_v[j].data()), st.kv_v[j].size() * sizeof(bf16));
+            }
+        };
+        if (const char* ld = std::getenv("SPEC_LOAD7")) {
+            hybrid_engine_state st(0, 0);
+            const std::string pre = ld;
+            const size_t fb = std::filesystem::file_size(pre + ".fixed.bin"), kb = std::filesystem::file_size(pre + ".kv.bin");
+            const int ng = 8;
+            const size_t rows_elems = kb / sizeof(bf16) / (2 * ng);
+            st.state.resize(1);
+            st.state[0] = buffer<bf16>(fb / sizeof(bf16));
+            std::ifstream(pre + ".fixed.bin", std::ios::binary).read(reinterpret_cast<char*>(st.state[0].data()), fb);
+            std::ifstream kv(pre + ".kv.bin", std::ios::binary);
+            st.kv_k.resize(ng);
+            st.kv_v.resize(ng);
+            for (int j = 0; j < ng; j++) {
+                st.kv_k[j] = buffer<bf16>(rows_elems);
+                st.kv_v[j] = buffer<bf16>(rows_elems);
+                kv.read(reinterpret_cast<char*>(st.kv_k[j].data()), rows_elems * sizeof(bf16));
+                kv.read(reinterpret_cast<char*>(st.kv_v[j].data()), rows_elems * sizeof(bf16));
+            }
+            st.filled = true;
+            st.context_length = st.general_token_idx = P + R - 1;
+            st.kv_from = P;
+            if (e.write_state(st) != P + R - 1) { std::printf("SPEC_LOAD7: state not taken\n"); return 1; }
+            const auto l = e.forward(B[R - 1]);
+            std::vector<float> x(VOCAB);
+            for (int c = 0; c < VOCAB; c++) x[c] = float(l[c]);
+            write_f32(out + "/" + name + ".x7.bin", x);
+            std::printf("%s: SPEC_LOAD7 %s -> x7\n", name.c_str(), ld);
+            return 0;
+        }
         t = clk::now();
         for (int i = 0; i < R; i++) {
+            if (i == R - 1 && std::getenv("SPEC_SAVE7")) save_st(out + "/" + name + ".s7");
             const auto l = e.forward(B[i]);
             const float* v = v1.logits.data() + (size_t)i * VOCAB_PAD;
+            if (dump) {
+                dv.insert(dv.end(), v, v + VOCAB);
+                for (int c = 0; c < VOCAB; c++) df.push_back(float(l[c]));
+            }
             bool eq = true;
-            int a = 0, av = 0;
+            int a = 0, a2 = -1, av = 0;
             for (int c = 0; c < VOCAB; c++) {
                 const float fl = float(l[c]);
                 const float vb = float(bf16(v[c]));
                 if (fl != vb) eq = false;
                 maxd = std::max(maxd, (double)std::fabs(fl - v[c]));
-                if (fl > float(l[a])) a = c;
+                if (fl > float(l[a])) { a2 = a; a = c; }
+                else if (c != a && (a2 < 0 || fl > float(l[a2]))) a2 = c;
                 if (v[c] > v[av]) av = c;
             }
             exact += eq;
             argm += a == av;
+            // a differing argmax: the gates accept it as a near-tie flip when forward's top-2 gap is small and verify took the runner-up
+            if (a != av)
+                std::printf("%s: V  row %d (position %d) argmax forward %d verify %d | forward top2 %d %.4f / %d %.4f gap %.4f, verify %s\n",
+                            name.c_str(), i, P + i, a, av, a, float(l[a]), a2, float(l[a2]), float(l[a]) - float(l[a2]),
+                            av == a2 ? "took forward's runner-up" : "took another token");
         }
         std::printf("%s: V  sequential %.2f s; logits bf16-exact %d/%d rows, max |diff| %.4g, argmax equal %d/%d\n", name.c_str(),
                     sec_since(t), exact, R, maxd, argm, R);
+        if (dump) {
+            write_f32(out + "/" + name + ".v_ver.bin", dv);
+            write_f32(out + "/" + name + ".v_fwd.bin", df);
+            // NAME.st_fixed.bin (conv state + SWA rows, model::save_fixed) and NAME.st_kv.bin ([global slot][K | V][R][KVD]
+            // bf16) of the state after the forward() calls
+            hybrid_engine_state st(0, 0);
+            e.read_state(st, P);
+            std::ofstream(out + "/" + name + ".st_fixed.bin", std::ios::binary)
+                .write(reinterpret_cast<const char*>(st.state[0].data()), st.state[0].size() * sizeof(bf16));
+            std::ofstream kv(out + "/" + name + ".st_kv.bin", std::ios::binary);
+            for (size_t j = 0; j < st.kv_k.size(); j++) {
+                kv.write(reinterpret_cast<const char*>(st.kv_k[j].data()), st.kv_k[j].size() * sizeof(bf16));
+                kv.write(reinterpret_cast<const char*>(st.kv_v[j].data()), st.kv_v[j].size() * sizeof(bf16));
+            }
+            if (std::getenv("SPEC_DUMP_ONLY")) return 0;
+        }
         // the engine's decode may be the NPU's (not bit-equal to the host model's): exact is required only when both are host
         if (argm != R) failures++;
     }
