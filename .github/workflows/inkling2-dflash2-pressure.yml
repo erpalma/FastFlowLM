@@ -8,7 +8,7 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
-# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a), kill-switch determinism study (--diag 3).
+# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a), long-prompt empty-answer study (--diag2 10).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -62,7 +62,7 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag 3 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag2 10 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

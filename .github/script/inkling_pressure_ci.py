@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = "flm.exe" if os.name == "nt" else "flm"
 FOLDER = "Inkling-2-Mini-NPU2"
 TAG, BASE = "inkling-2-dflash2:mini", "inkling-2:mini"
+LONG = "text1692,text1759,text3414,text3433,text3425,think_long,img+text"
 
 
 def flm(d):
@@ -55,6 +56,7 @@ def main():
     ap.add_argument("--stock")
     ap.add_argument("--out", required=True)
     ap.add_argument("--diag", type=int, default=0, help="kill-switch determinism study with this many passes")
+    ap.add_argument("--diag2", type=int, default=0, help="long-prompt empty-answer study with this many passes")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -72,6 +74,16 @@ def main():
         if not step(f"pull {m}", [flm(a.new), "pull", m], 3600):
             print("RESULT FAIL")
             return 1
+    if a.diag2:
+        # empty-answer study on inkling-2:mini, prompts past the 2048-row SWA ring only: every phase runs, raw output logged
+        n = ["--seconds", "0", "--passes", str(a.diag2), "--only", LONG, "--server-env", "FLM_LOG_RAW_OUTPUT=1"]
+        res = {}
+        for tag, env in (("ctrl", []), ("split0", ["INKLING2_SPLIT=0"]), ("npuattn0", ["INKLING2_NPU_ATTN=0"])):
+            ev = [x for e in env for x in ("--server-env", e)]
+            res[tag] = press(a.new, out, tag, BASE, *n, *ev, "--dump", j(f"dump_{tag}.json"))
+        print("\n===== diag2:", res, flush=True)
+        print("RESULT", "PASS" if all(res.values()) else "FAIL", flush=True)
+        return 0 if all(res.values()) else 1
     if a.diag:
         # the kill-switch determinism study: every phase runs (no stop at a failure), a.diag passes each, answers dumped
         n = ["--seconds", "0", "--passes", str(a.diag)]

@@ -252,12 +252,17 @@ def run(port, a, reqs, pid=None):
     print(f"server memory at start {mem(pid)}", flush=True)
     ref = {}
     dump = {}
+    empty = []
     for rnd in range(1, a.passes + 1):
         for name, b in reqs:
             t = time.time()
             r1, usage = post(port, b)
             r2 = post_stream(port, b)[0]
             dump.setdefault(rnd, {})[name] = [r1, r2]
+            for kind, r in (("plain", r1), ("stream", r2)):
+                if not any(json.loads(r)[:3]):
+                    empty.append((rnd, name, kind))
+                    print(f"  EMPTY pass {rnd} {name} {kind} at {time.strftime('%H:%M:%S')}", flush=True)
             if rnd == 1:
                 ref[name] = r1
             same = r1 == r2 == ref[name]
@@ -274,6 +279,8 @@ def run(port, a, reqs, pid=None):
         print(f"reference pass {rnd} done (failed so far: {failed})", flush=True)
         if a.dump:
             json.dump(dump, open(a.dump, "w"))
+    print(f"empty answers: {len(empty)} of {2 * a.passes * len(reqs)} {empty}", flush=True)
+    failed |= bool(empty)
     if a.ref_out:
         json.dump(ref, open(a.ref_out, "w"))
     if a.ref_in:
@@ -325,6 +332,7 @@ def main():
     ap.add_argument("--expect-identical", action="store_true")
     ap.add_argument("--passes", type=int, default=2, help="reference passes (plain + stream each)")
     ap.add_argument("--dump", help="every pass's answers, JSON {pass: {name: [plain, stream]}}")
+    ap.add_argument("--only", help="comma list of request names to keep")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--switch-model")
     ap.add_argument("--switch-cycles", type=int, default=3)
@@ -334,6 +342,9 @@ def main():
     a = ap.parse_args()
     MODEL = a.model
     reqs = build_requests()
+    if a.only:
+        keep = a.only.split(",")
+        reqs = [r for r in reqs if r[0] in keep]
     print(len(reqs), "distinct requests", flush=True)
     if a.port:
         if not a.pid and os.environ.get("FLM_PID_FILE"):   # a server started by a wrapper script
