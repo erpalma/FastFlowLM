@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""incoai/Inkling-2-Mini-DFlash2 draft (HF safetensors) -> dflash_weight.q4nx, big matrices in bfp16.
+"""incoai/Inkling-2-Mini-DFlash2 draft (HF safetensors) -> dflash_weight.q4nx, big matrices in bfp16 (default) or Q4_K.
 
 The draft is a 5-layer Qwen3-style block-diffusion model (hidden 2304, sliding window 2048, block 8) with two-tap
 dynamic convolutions and a low-rank candidate selector. It shares the target's token embedding and lm_head, so the
@@ -13,6 +13,10 @@ largest biased fp32 exponent of the 8 values. Round to nearest even, saturating 
 below 6 is zero. 9 bytes per 8 values (1.125 B/weight). A matrix [N, K] is stored row-major as uint8 [N, K/8, 9]
 (byte 0 = e, bytes 1..8 = q as int8); the engine repacks it into the order its kernel consumes at load, exactly as
 inkling2_bfp16::pack_group does for activations.
+
+Q4_K (matmul_format="q4k"): llama.cpp's Q4_K quantizer (ggml_quantize_chunk via ctypes, libggml-base.so or
+GGML_BASE_LIB) and the FLM q4_k block (32 rows x 256 columns, 4736 B; int8 [N/32, K/256, 4736]) of the base model,
+so the engine streams them with the 8-row Q4_K projection of the verify overlay.
 
 Everything else stays BF16 in its HF layout:
   * norms and q/k head norms (vectors)
@@ -30,6 +34,8 @@ from safetensors import safe_open
 
 from ..model_converter import __Q4NX_Converter
 from ..constants import ModelArch
+from ..gguf_tensor import GGUFTensor
+from .qwen38_dflash2 import _load_ggml, GGML_TYPE_Q4_K, Q4_K_BLOCK, Q4_K_BYTES
 
 BFP16_GROUP = 8
 BFP16_BYTES = 9
@@ -64,11 +70,26 @@ def bfp16_unpack(blob):
 class Inkling2DFlash2(__Q4NX_Converter, model_arch=ModelArch.INKLING2_DFLASH2):
     """Not driven by a GGUF: build with `Inkling2DFlash2(hf_dir)` and call `convert(out_dir)`."""
 
-    def __init__(self, hf_dir, ggml_lib=None):
+    def __init__(self, hf_dir, ggml_lib=None, matmul_format="bfp16"):
+        assert matmul_format in ("bfp16", "q4k"), matmul_format
         self.hf_dir = hf_dir
         self.gguf_tensors = {}
         self.q4nx_tensors = {}
+        self.matmul_format = matmul_format
         self._load_config()
+        if matmul_format == "q4k":
+            self.ggml = _load_ggml(ggml_lib)
+
+    def pack_q4k(self, w):
+        """[N, K] -> the FLM q4_k blocks int8 [N/32, K/256, 4736] (ggml Q4_K, then the base model's block packing)."""
+        n, k = w.shape
+        assert k % Q4_K_BLOCK == 0 and n % self.row_block_size == 0, (n, k)
+        src = np.ascontiguousarray(w.to(torch.float32).numpy())
+        raw = np.empty(n * k // Q4_K_BLOCK * Q4_K_BYTES, dtype=np.uint8)
+        got = self.ggml.ggml_quantize_chunk(GGML_TYPE_Q4_K, src.ctypes.data, raw.ctypes.data, 0, n, k, None)
+        assert got == raw.size, (got, raw.size)
+        t, u, q = GGUFTensor.unpack_q4_k(raw, k)
+        return self._pack_q4k(t, u, q)
 
     def _create_name_maps(self):
         self.forward_name_map = {}
@@ -92,12 +113,19 @@ class Inkling2DFlash2(__Q4NX_Converter, model_arch=ModelArch.INKLING2_DFLASH2):
                 continue
             w = f.get_tensor(name)
             qname = self.q4nx_name(name)
-            if self.is_matmul(name):
+            if self.is_matmul(name) and self.matmul_format == "q4k":
+                print(f"[Q4_K] {name} {tuple(w.shape)}", flush=True)
+                self.q4nx_tensors[qname] = self.pack_q4k(w)
+            elif self.is_matmul(name):
                 print(f"[bfp16] {name} {tuple(w.shape)}", flush=True)
                 self.q4nx_tensors[qname] = bfp16_pack(w)
             else:
                 print(f"[BF16] {name} {tuple(w.shape)}", flush=True)
                 self.q4nx_tensors[qname] = w.to(torch.bfloat16).contiguous()
-        self.q4nx_metadata = {"format": "inkling2-dflash2-bfp16-v1",
-                              "bfp16": "uint8 [N, K/8, 9]: e, 8 x int8 q; value q * 2^(e-133); e < 6 -> zero"}
+        if self.matmul_format == "q4k":
+            self.q4nx_metadata = {"format": "inkling2-dflash2-q4k-v1",
+                                  "q4k": "int8 [N/32, K/256, 4736]: the FLM q4_k block of the base model"}
+        else:
+            self.q4nx_metadata = {"format": "inkling2-dflash2-bfp16-v1",
+                                  "bfp16": "uint8 [N, K/8, 9]: e, 8 x int8 q; value q * 2^(e-133); e < 6 -> zero"}
         self._export_q4nx_tensors(q4nx_path, filename="dflash_weight.q4nx")
