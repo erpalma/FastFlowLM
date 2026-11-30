@@ -22,6 +22,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -361,6 +362,7 @@ public:
         this->cap = cap;
         this->rows.assign((size_t)cap * NTAP * D, 0.0f);
         this->lo = this->hi = 0;
+        this->written_min = INT_MAX;
     }
     bool on() const { return this->cap > 0; }
     /// \brief taps of position p ([NTAP][D]), valid iff lo <= p < hi
@@ -370,6 +372,7 @@ public:
     void begin(int p0) {
         if (p0 > this->hi || p0 < this->lo) this->lo = p0;   // a gap (tokens run elsewhere) or a jump back past the oldest
         this->hi = p0;
+        this->written_min = std::min(this->written_min, p0);
     }
     /// \brief the step ended at position p1
     void end(int p1) {
@@ -379,6 +382,7 @@ public:
     /// \brief positions >= p are no longer valid (rollback)
     void truncate(int p) { if (this->hi > p) this->hi = std::max(p, this->lo); }
     int cap = 0, lo = 0, hi = 0;
+    int written_min = INT_MAX;   // the lowest position a step began at since the caller last set it to INT_MAX
     std::vector<float> rows;
 };
 

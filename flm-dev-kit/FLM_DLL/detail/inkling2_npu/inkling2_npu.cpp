@@ -339,7 +339,7 @@ int inkling2_npu::Impl::write_state_kv(const hybrid_engine_state& st) {
     return st.context_length;
 }
 
-int inkling2_npu::Impl::write_state(const hybrid_engine_state& st) {
+int inkling2_npu::Impl::write_state(const hybrid_engine_state& st, bool own) {
     this->sync_host();
     if (!this->state_fits(st)) {
         header_print_r("FLM", "No valid state to write");
@@ -349,8 +349,16 @@ int inkling2_npu::Impl::write_state(const hybrid_engine_state& st) {
     this->write_state_kv(st);
     // rows before kv_from are the caller's to have put back (write_state_kv of an older state)
     this->model.load_fixed(reinterpret_cast<const u8*>(st.state[0].data()), st.context_length);
-    // another sequence's state: the taps and the drafter's context before it may be of other tokens
-    this->forget_drafter_context(st.context_length);
+    if (own) {
+        // the checkpoint's own tokens: the taps below its length that are still kept and that no step rewrote since the
+        // checkpoint (taps.written_min) are of the same tokens, and so is the drafter's context below that
+        const int h = std::min({st.context_length, this->taps.written_min, this->taps.hi});
+        this->taps.truncate(h);
+        this->df_limit = std::min(this->df_limit, h);
+    } else {
+        // another sequence's state: the taps and the drafter's context before it may be of other tokens
+        this->forget_drafter_context(st.context_length);
+    }
     return st.context_length;
 }
 
@@ -946,14 +954,16 @@ int inkling2_npu::checkpoint() {
     if (!this->_impl->legacy_checkpoint) {
         this->_impl->legacy_checkpoint = this->_impl->new_state();
     }
-    return this->_impl->read_state(*this->_impl->legacy_checkpoint, std::numeric_limits<int>::max());
+    const int L = this->_impl->read_state(*this->_impl->legacy_checkpoint, std::numeric_limits<int>::max());
+    this->_impl->taps.written_min = INT_MAX;   // restore() keeps the taps below L that are not rewritten from here on
+    return L;
 }
 
 int inkling2_npu::restore() {
     if (!this->_impl->legacy_checkpoint) {
         return -1;
     }
-    return this->_impl->write_state(*this->_impl->legacy_checkpoint);
+    return this->_impl->write_state(*this->_impl->legacy_checkpoint, true);
 }
 
 std::unique_ptr<hybrid_engine_state> inkling2_npu::new_state() { return this->_impl->new_state(); }

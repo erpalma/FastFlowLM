@@ -151,7 +151,9 @@ struct inkling2_npu::Impl {
 
     std::unique_ptr<hybrid_engine_state> new_state();
     int read_state(hybrid_engine_state& st, int kv_from);
-    int write_state(const hybrid_engine_state& st);
+    /// \param own st is this engine's checkpoint (restore()): the taps and the drafter's context below its length that no
+    ///        step rewrote since the checkpoint are kept; any other state makes the drafter start over
+    int write_state(const hybrid_engine_state& st, bool own = false);
     int write_state_kv(const hybrid_engine_state& st);
     bool state_fits(const hybrid_engine_state& st) const;
     /// \brief one decode token on the NPU (host fallback if a run fails): logits_f32
