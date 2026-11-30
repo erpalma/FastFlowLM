@@ -11,6 +11,8 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <chrono>
 #include <thread>
 #include <limits>
 #include <stdexcept>
@@ -347,6 +349,8 @@ int inkling2_npu::Impl::write_state(const hybrid_engine_state& st) {
     this->write_state_kv(st);
     // rows before kv_from are the caller's to have put back (write_state_kv of an older state)
     this->model.load_fixed(reinterpret_cast<const u8*>(st.state[0].data()), st.context_length);
+    // another sequence's state: the taps and the drafter's context before it may be of other tokens
+    this->forget_drafter_context(st.context_length);
     return st.context_length;
 }
 
@@ -432,6 +436,7 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
             d->prefill->prewarm(std::min(inkling2_host::model::chunk(), d->MAX_L));
             d->model.set_offload(d->prefill.get());
             d->make_fused();
+            d->load_drafter();
         } catch (...) {
             err = std::current_exception();
         }
@@ -446,48 +451,385 @@ void inkling2_npu::enable_taps(int window) {
     d->model.set_tap_sink(window > 0 ? &d->taps : nullptr);
 }
 
+void inkling2_npu::Impl::verify_block(const int* ids, float* logits) {
+#if !defined(FLM_USE_HRX)
+    this->v8_active = false;
+    if (this->verify_npu(ids, logits)) return;
+#endif
+    // the host model runs the block (the fused decode keeps no per-layer states to tap or to snapshot)
+    this->sync_host();
+    const size_t cf = this->model.conv_floats();
+    this->verify_conv.resize(cf * (VERIFY_ROWS + 1));
+    this->verify_base = this->model.position();
+    for (int i = 0; i < VERIFY_ROWS; i++) {
+        this->model.save_conv(this->verify_conv.data() + cf * i);
+        this->model.run(ids + i, 1, logits + (size_t)i * VOCAB_PAD);
+        for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)i * VOCAB_PAD + c] = -1e30f;
+    }
+    this->model.save_conv(this->verify_conv.data() + cf * VERIFY_ROWS);
+}
+
+void inkling2_npu::Impl::rollback_block(int keep) {
+    keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
+#if !defined(FLM_USE_HRX)
+    if (this->v8_active && this->v8) {
+        this->v8->commit(keep);
+        this->dev_ids.resize(this->dev_ids.size() - VERIFY_ROWS + keep);
+        this->taps.truncate(this->verify_base + keep);
+        this->verify_base = -1;
+        this->v8_active = false;
+        return;
+    }
+#endif
+    this->sync_host();
+    this->model.load_conv(this->verify_conv.data() + this->model.conv_floats() * keep);
+    this->model.set_position(this->verify_base + keep);
+    this->taps.truncate(this->verify_base + keep);
+    this->verify_base = -1;
+}
+
 void inkling2_npu::verify(const int* ids, float* logits) {
     Impl* d = this->_impl;
-    d->compute.call([d, ids, logits] {
-#if !defined(FLM_USE_HRX)
-        d->v8_active = false;
-        if (d->verify_npu(ids, logits)) return;
-#endif
-        // the host model runs the block (the fused decode keeps no per-layer states to tap or to snapshot)
-        d->sync_host();
-        const size_t cf = d->model.conv_floats();
-        d->verify_conv.resize(cf * (VERIFY_ROWS + 1));
-        d->verify_base = d->model.position();
-        for (int i = 0; i < VERIFY_ROWS; i++) {
-            d->model.save_conv(d->verify_conv.data() + cf * i);
-            d->model.run(ids + i, 1, logits + (size_t)i * VOCAB_PAD);
-            for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)i * VOCAB_PAD + c] = -1e30f;
-        }
-        d->model.save_conv(d->verify_conv.data() + cf * VERIFY_ROWS);
-    });
+    d->compute.call([d, ids, logits] { d->verify_block(ids, logits); });
 }
 
 void inkling2_npu::rollback(int keep) {
     Impl* d = this->_impl;
     if (d->verify_base < 0) throw std::runtime_error("inkling2: rollback without a verify");
-    keep = std::clamp(keep, 0, (int)VERIFY_ROWS);
-    d->compute.call([d, keep] {
-#if !defined(FLM_USE_HRX)
-        if (d->v8_active && d->v8) {
-            d->v8->commit(keep);
-            d->dev_ids.resize(d->dev_ids.size() - VERIFY_ROWS + keep);
-            d->taps.truncate(d->verify_base + keep);
-            d->verify_base = -1;
-            d->v8_active = false;
-            return;
+    d->compute.call([d, keep] { d->rollback_block(keep); });
+}
+
+// =============================================================================
+// speculative decoding with the DFlash2 drafter
+// =============================================================================
+void inkling2_npu::Impl::load_drafter() {
+    std::string dir = this->config._json_config.value("draft_model_path", std::string());
+    if (const char* e = std::getenv("FLM_DFLASH_PATH")) {
+        if (e[0]) dir = e;
+    }
+    if (dir.empty()) return;
+    if (const char* off = std::getenv("FLM_DFLASH"); off && std::strcmp(off, "0") == 0) {
+        header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
+        return;
+    }
+    auto warn = [](const std::string& why) {
+        header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
+    };
+#if defined(FLM_USE_HRX)
+    warn("decode runs on the host with HRX");
+#else
+    static_assert(dflash2::D == D && dflash2::NTAP == NTAP && dflash2::BLOCK == VERIFY_ROWS, "drafter / target shapes");
+    const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
+    const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
+    const std::string xb = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "dflash2.xclbin");
+    if (!this->fused) return warn("the decode is not on the NPU");
+    if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
+    if (!std::filesystem::exists(xb)) return warn("no " + xb);
+    size_t head_rows = 0;
+    try {
+        int mask_id = 200056;
+        if (std::ifstream cf(utils::path_join(dir, "config.json")); cf) {
+            const nlohmann::json c = nlohmann::json::parse(cf);
+            const nlohmann::json dc = c.value("dflash_config", nlohmann::json::object());
+            mask_id = dc.value("mask_token_id", mask_id);
+            if (dc.value("block_size", VERIFY_ROWS) != VERIFY_ROWS) throw std::runtime_error("block_size is not 8");
+            const std::vector<int> want(TAP_VISIT, TAP_VISIT + NTAP);
+            if (dc.contains("target_layer_ids") && dc["target_layer_ids"].get<std::vector<int>>() != want)
+                throw std::runtime_error("target_layer_ids are not 5, 23, 41, 48");
         }
+        if (mask_id < 0 || mask_id >= VOCAB) throw std::runtime_error("mask_token_id out of range");
+        auto dr = std::make_unique<dflash2::drafter>();
+        dr->load(wfile);
+        std::vector<int> ids;
+        if (std::ifstream f(vfile); f) {
+            for (int id; f >> id;)
+                if (id >= 0 && id < VOCAB) ids.push_back(id);
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        }
+        if (!ids.empty()) {
+            // the pruned head's rows of the target's Q8_0 lm_head ([N/32][K/256] blocks: 32 x 8 bf16 scales, 32 x 256 int8)
+            const auto& q = this->model.w().lm_head;
+            auto row = [&q](int id, float* dst) {
+                const int r = id % 32;
+                for (int cb = 0; cb < q.col_blocks(); cb++) {
+                    const uint8_t* b = q.block(id / 32, cb);
+                    const uint16_t* sc = (const uint16_t*)b;
+                    const int8_t* qs = (const int8_t*)(b + 512);
+                    for (int c = 0; c < 256; c++) {
+                        const uint32_t u = (uint32_t)sc[(c / 32) * 32 + r] << 16;
+                        float s;
+                        std::memcpy(&s, &u, 4);
+                        dst[256 * cb + c] = s * (float)qs[c * 32 + r];
+                    }
+                }
+            };
+            dr->set_vocab(ids, row, true);
+            head_rows = ids.size();
+        } else {
+            header_print_r("WARNING", "inkling2: no " + vfile + ": the drafter scores the whole vocabulary on the host (slow)");
+            const weights* w = &this->model.w();
+            this->df_lm = [w](const float* hn, int T, float* lg) { lm_head_raw(*w, hn, T, lg); };
+            head_rows = VOCAB;
+        }
+        auto mm = std::make_unique<dflash2::npu_matmul>(this->npu, xb);
+        dr->set_backend(mm.get());
+        this->df_mask_emb.resize(D);
+        this->df_anchor_emb.resize(D);
+        embed_token(this->model.w(), mask_id, this->df_mask_emb.data());
+        this->df_mm = std::move(mm);
+        this->df = std::move(dr);
+    } catch (const std::exception& e) {
+        this->df.reset();
+        this->df_mm.reset();
+        return warn(e.what());
+    }
+    // the verify (built now rather than at the first request: it prints its kernel caps at load)
+    if (!this->v8_tried) this->make_v8();
+    if (!this->v8) {
+        this->df.reset();
+        this->df_mm.reset();
+        return warn("the verify of 8 tokens is not on the NPU");
+    }
+    // the drafter reads the target's hidden states at four layer visits of the latest 2048 positions
+    this->taps.resize(2048);
+    this->model.set_tap_sink(&this->taps);
+    header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, " << xb << ")");
 #endif
-        d->sync_host();
-        d->model.load_conv(d->verify_conv.data() + d->model.conv_floats() * keep);
-        d->model.set_position(d->verify_base + keep);
-        d->taps.truncate(d->verify_base + keep);
-        d->verify_base = -1;
-    });
+}
+
+void inkling2_npu::Impl::forget_drafter_context(int L) {
+    this->taps.lo = this->taps.hi = std::max(0, L);
+    this->df_reset_pending = true;
+}
+
+void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
+#if defined(FLM_USE_HRX)
+    (void)last_token;
+    (void)max_draft;
+    (void)out;
+    this->sc.declines++;
+#else
+    using clk = std::chrono::steady_clock;
+    auto us = [](clk::time_point a, clk::time_point b) {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    constexpr int R = VERIFY_ROWS;
+    const int k = std::min(max_draft, R - 1);
+    const int pos = this->on_device ? this->fused->position() : this->model.position();
+    // a verify writes R rows: the block must fit below MAX_L
+    if (!this->df || this->df_broken || k <= 0 || pos <= 0 || pos + R > this->MAX_L || last_token < 0 || last_token >= VOCAB) {
+        this->sc.declines++;
+        return;
+    }
+    if (!this->v8_tried) this->make_v8();
+    if (!this->v8 || !this->fused) {
+        this->sc.declines++;
+        return;
+    }
+    const auto t0 = clk::now();
+    int blk[R];
+    int ext_rows = 0;
+    clk::time_point t1, t2;
+    try {
+        // the drafter's context up to the anchor: the taps of the positions run since its last extend
+        if (this->df_reset_pending) {
+            this->df->reset();
+            this->df_reset_pending = false;
+            this->df_limit = 1 << 30;
+        }
+        const int have = std::min({this->df->context_length(), this->df_limit, pos});
+        this->df_limit = 1 << 30;
+        if (have < pos) {
+            if (this->taps.on() && this->taps.hi == pos && this->taps.lo < pos) {
+                // the taps kept (a window of the latest positions); older context than that is dropped
+                const int from = std::max(have, this->taps.lo);
+                if (from > have) this->df->restart(from);
+                ext_rows = pos - from;
+                this->df_taps.resize((size_t)ext_rows * NTAP * D);
+                for (int p = from; p < pos; p++)
+                    std::memcpy(this->df_taps.data() + (size_t)(p - from) * NTAP * D, this->taps.row(p), sizeof(float) * NTAP * D);
+                this->df->extend(from, ext_rows, this->df_taps.data());
+            } else {
+                // tokens ran without taps (one-token decode): the drafter starts over at the anchor
+                this->df->restart(pos);
+                this->sc.restarts++;
+            }
+        } else if (this->df->context_length() != pos) {
+            this->df->extend(pos, 0, nullptr);   // past the sequence (it was cut back): forget the rows beyond it
+        }
+        t1 = clk::now();
+        embed_token(this->model.w(), last_token, this->df_anchor_emb.data());
+        blk[0] = last_token;
+        this->df->draft(pos, last_token, this->df_anchor_emb.data(), this->df_mask_emb.data(), this->df_lm, blk + 1);
+        t2 = clk::now();
+    } catch (const std::exception& e) {
+        // the target is untouched; a drafter whose NPU run failed is not used again
+        header_print_r("WARNING", std::string("inkling2: the DFlash2 drafter failed (") + e.what() + "); decoding one token at a time");
+        this->df_broken = true;
+        this->sc.declines++;
+        return;
+    }
+    this->spec_logits.resize((size_t)R * VOCAB_PAD);
+    this->verify_block(blk, this->spec_logits.data());
+    if (!this->v8_active) this->sc.host_verifies++;
+    const auto t3 = clk::now();
+    // row j's token (argmax, or the chooser's) against draft j + 1: the agreeing prefix plus the first differing token
+    auto argmax = [](const float* l) { return (int)(std::max_element(l, l + VOCAB) - l); };
+    auto is_stop = [this](int t) { return std::find(this->stop_tokens.begin(), this->stop_tokens.end(), t) != this->stop_tokens.end(); };
+    int accepted = 0;
+    bool stopped = false;
+    try {
+        for (int j = 0; j <= k; j++) {
+            const float* row = this->spec_logits.data() + (size_t)j * VOCAB_PAD;
+            const int c = this->spec_chooser ? this->spec_chooser(j, row, VOCAB_PAD) : argmax(row);
+            out.push_back(c);
+            if (is_stop(c)) {
+                stopped = j < k && c == blk[j + 1];
+                break;
+            }
+            if (j == k || c != blk[j + 1]) break;
+            accepted++;
+        }
+    } catch (...) {
+        out.clear();
+        this->rollback_block(0);
+        throw;
+    }
+    const int commit = (int)out.size();
+    // the statistics measure the drafter against the target, blind to where a stop token cut the commit
+    int acc_stat = accepted;
+    if (stopped && !this->spec_chooser) {
+        acc_stat++;
+        while (acc_stat < k && argmax(this->spec_logits.data() + (size_t)acc_stat * VOCAB_PAD) == blk[acc_stat + 1]) acc_stat++;
+    }
+    this->rollback_block(commit);
+    const auto t4 = clk::now();
+    this->spec_logit_rows = commit;
+    this->sc.cycles++;
+    this->sc.drafted += k;
+    this->sc.accepted += acc_stat;
+    this->sc.tokens += commit;
+    this->sc.hist[std::min(acc_stat, R - 1)]++;
+    this->sc.draft_us += us(t1, t2);
+    this->sc.verify_us += us(t2, t3);
+    this->sc.commit_us += us(t3, t4);
+    if (this->spec_prime_pending && ext_rows > 0) {
+        // the prompt's taps into the drafter: prompt-phase work, outside the cycle
+        this->spec_last_prime_us = us(t0, t1);
+        this->sc.prime_us += this->spec_last_prime_us;
+        this->sc.prime_cycles++;
+        this->sc.prime_rows += ext_rows;
+        this->sc.cycle_us += us(t1, t4);
+    } else {
+        this->sc.extend_us += us(t0, t1);
+        this->sc.extend_rows += ext_rows;
+        this->sc.cycle_us += us(t0, t4);
+    }
+    this->spec_prime_pending = false;
+#endif
+}
+
+std::string inkling2_npu::Impl::spec_stats_line() const {
+    if (this->sc.cycles == 0) return std::string();
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "DFlash acceptance length: %.2f, hit rate: %.1f%%", (double)this->sc.accepted / this->sc.cycles,
+                  100.0 * this->sc.accepted / std::max<uint64_t>(1, this->sc.drafted));
+    std::string s(buf);
+    if (this->sc.declines) s += ", " + std::to_string((unsigned long long)this->sc.declines) + " declined";
+    return s;
+}
+
+std::string inkling2_npu::Impl::spec_timing_block() const {
+    const spec_counters& c = this->sc;
+    if (c.cycles == 0) return std::string();
+    const double cyc = (double)c.cycle_us;
+    auto pct = [cyc](uint64_t v) { return cyc > 0 ? 100.0 * v / cyc : 0.0; };
+    char buf[1536];
+    int n = 0;
+    n += std::snprintf(buf + n, sizeof buf - n, "    DFlash phase breakdown (%llu cycles, %llu tokens):\n", (unsigned long long)c.cycles,
+                       (unsigned long long)c.tokens);
+    if (c.prime_cycles)
+        n += std::snprintf(buf + n, sizeof buf - n, "      Prime   (%llu prompts, %llu rows):    %9.1f ms  %8.3f ms/row   [charged to prefill]\n",
+                           (unsigned long long)c.prime_cycles, (unsigned long long)c.prime_rows, c.prime_us / 1e3,
+                           c.prime_rows ? c.prime_us / 1e3 / c.prime_rows : 0.0);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Extend  (%llu rows):                %9.1f ms  %5.1f%%  %8.2f ms/cycle\n",
+                       (unsigned long long)c.extend_rows, c.extend_us / 1e3, pct(c.extend_us), c.extend_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, 5 layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
+                       (unsigned long long)c.cycles, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Verify  (%llu x %d rows%s):          %9.1f ms  %5.1f%%  %8.2f ms/verify\n",
+                       (unsigned long long)c.cycles, (int)VERIFY_ROWS,
+                       c.host_verifies ? (", " + std::to_string((unsigned long long)c.host_verifies) + " on the host").c_str() : "",
+                       c.verify_us / 1e3, pct(c.verify_us), c.verify_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
+                       pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Cycle total:                        %9.1f ms  %8.1f ms/cycle  %.1f ms/token\n", cyc / 1e3,
+                       cyc / 1e3 / c.cycles, c.tokens ? cyc / 1e3 / c.tokens : 0.0);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Drafts accepted per cycle (0..7):");
+    for (int i = 0; i < VERIFY_ROWS; i++) n += std::snprintf(buf + n, sizeof buf - n, " %llu", (unsigned long long)c.hist[i]);
+    if (c.restarts) n += std::snprintf(buf + n, sizeof buf - n, "; %llu cold restarts", (unsigned long long)c.restarts);
+    std::snprintf(buf + n, sizeof buf - n, "\n");
+    return std::string(buf);
+}
+
+bool inkling2_npu::supports_speculation() const {
+    const Impl* d = this->_impl;
+    return d->df != nullptr && !d->df_broken && d->fused != nullptr;
+}
+
+std::vector<int> inkling2_npu::speculate(int last_token, int max_draft) {
+    Impl* d = this->_impl;
+    std::vector<int> out;
+    d->spec_logit_rows = 0;
+    d->spec_last_prime_us = 0;
+    d->verify_base = -1;
+    d->compute.call([d, last_token, max_draft, &out] { d->speculate_cycle(last_token, max_draft, out); });
+    return out;
+}
+
+uint64_t inkling2_npu::last_speculation_prime_us() const { return this->_impl->spec_last_prime_us; }
+
+void inkling2_npu::set_stop_tokens(const std::vector<int>& ids) { this->_impl->stop_tokens = ids; }
+
+void inkling2_npu::set_speculation_chooser(std::function<int(int, const float*, int)> chooser) {
+    this->_impl->spec_chooser = std::move(chooser);
+}
+
+double inkling2_npu::mean_accepted_length() const {
+    const Impl* d = this->_impl;
+    return d->sc.cycles ? (double)d->sc.accepted / d->sc.cycles : 0.0;
+}
+
+double inkling2_npu::draft_hit_rate() const {
+    const Impl* d = this->_impl;
+    return d->sc.drafted ? (double)d->sc.accepted / d->sc.drafted : 0.0;
+}
+
+uint64_t inkling2_npu::speculation_cycles() const { return this->_impl->sc.cycles; }
+
+std::string inkling2_npu::speculation_stats() const { return this->_impl->spec_stats_line(); }
+
+void inkling2_npu::report_speculation_stats() const {
+    const std::string line = this->_impl->spec_stats_line();
+    if (!line.empty()) header_print("FLM", line);
+}
+
+std::string inkling2_npu::speculation_timing() const { return this->_impl->spec_timing_block(); }
+
+double inkling2_npu::speculation_phase_fraction() const {
+    const Impl::spec_counters& c = this->_impl->sc;
+    return c.cycle_us ? (double)(c.extend_us + c.draft_us + c.verify_us + c.commit_us) / c.cycle_us : 0.0;
+}
+
+const float* inkling2_npu::last_speculation_logits(int& rows, int& vocab) const {
+    const Impl* d = this->_impl;
+    rows = d->spec_logit_rows;
+    vocab = rows > 0 ? VOCAB_PAD : 0;
+    return rows > 0 ? d->spec_logits.data() : nullptr;
+}
+
+void inkling2_npu::reset_speculation_stats() {
+    this->_impl->sc = Impl::spec_counters{};   // not spec_prime_pending: live state, armed by the prefill before a reset
 }
 
 bool inkling2_npu::last_verify_on_npu() const { return this->_impl->v8_active; }
@@ -531,6 +873,7 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
     // warm switches need the array to themselves from the first layer to the last (inkling2_launch.hpp)
     inkling2_array_lock array(d->prefill && d->prefill->switched());
     d->verify_base = -1;
+    d->spec_prime_pending = true;
     d->compute.call([d, &ids, images] {
         d->sync_host();
         if (!images) {
@@ -546,13 +889,19 @@ buffer<bf16> inkling2_npu::prefill(std::vector<int>& ids, void* payload) {
 }
 
 void inkling2_npu::set_context_length(int L) {
-    if (L == 0) this->_impl->on_device = false;   // nothing of the device's tokens is kept
-    this->_impl->sync_host();
+    Impl* d = this->_impl;
+    if (L == 0) d->on_device = false;   // nothing of the device's tokens is kept
+    d->sync_host();
     if (L == 0) {
-        this->_impl->model.reset();
+        d->model.reset();
+        d->forget_drafter_context(0);
     }
     else {
-        this->_impl->model.set_position(std::clamp(L, 0, this->_impl->MAX_L));
+        L = std::clamp(L, 0, d->MAX_L);
+        d->model.set_position(L);
+        // the drafter's context and the taps hold the same tokens below L
+        d->taps.truncate(L);
+        d->df_limit = std::min(d->df_limit, L);
     }
 }
 

@@ -32,6 +32,7 @@
 #include <immintrin.h>
 #include <omp.h>
 
+#if !defined(FLM_USE_HRX)
 namespace dflash2 {
 namespace {
 constexpr int UNIT = 4736, X_OFF = 128, YU = 96, NCH = 16, OP_PROJ8 = 8, OP_GEMMB = 11, OP_ATTN = 13, KMAX = 3072;
@@ -40,7 +41,10 @@ npu_it_channel chn(int r) { return r ? it_channel_1 : it_channel_0; }
 // 64 floats (times s) -> bf16, rounded to nearest even
 void f2bf64(const float* x, uint16_t* d, float s = 1.0f) {
     const __m512 vs = _mm512_set1_ps(s);
-    for (int i = 0; i < 64; i += 16) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), (__m256i)_mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_loadu_ps(x + i), vs)));
+    for (int i = 0; i < 64; i += 16) {
+        const __m256bh h = _mm512_cvtneps_pbh(_mm512_mul_ps(_mm512_loadu_ps(x + i), vs));
+        std::memcpy(d + i, &h, sizeof h);   // no vector cast: MSVC and GCC type __m256bh differently
+    }
 }
 
 // A run that does not complete leaves cores stalled; tearing its hw context down right away can wedge amdxdna
@@ -148,9 +152,8 @@ struct npu_matmul::impl {
 
 npu_matmul::npu_matmul(npu_xclbin_manager* npu, const std::string& xclbin) : p_(new impl) {
     p_->npu = npu;
-    // with XRT active, OpenMP teams wider than the 16 physical cores' worth of fast threads oversubscribe the host side of
-    // the runs (host attention / selector 5-20x slower at 32 threads): keep the teams at 16 at most
-    if (omp_get_max_threads() > 16) omp_set_num_threads(16);
+    // the team size is the caller's (the engine's compute thread): with XRT active, teams wider than 16 threads
+    // oversubscribe the host side of the runs (host attention / selector 5-20x slower at 32 threads)
     p_->am = npu->register_xclbin(xclbin);
     p_->app = p_->am->create_app();
 }
@@ -645,3 +648,33 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
 }
 
 }  // namespace dflash2
+#else   // FLM_USE_HRX: the runs below are XRT runs; the drafter has no NPU backend there (the engine does not speculate)
+namespace dflash2 {
+struct npu_matmul::impl {};
+npu_matmul::npu_matmul(npu_xclbin_manager*, const std::string&) { throw std::runtime_error("dflash2: no NPU backend on HRX"); }
+npu_matmul::~npu_matmul() = default;
+int npu_matmul::add(const std::vector<part>&, int) { return -1; }
+void npu_matmul::commit() {}
+void npu_matmul::run(int, const float*, int, float*, int) {}
+void npu_matmul::run_q4k(int, const float*, int, float*, int) {}
+void npu_matmul::attn_init(int) {}
+bool npu_matmul::has_attention() const { return false; }
+void npu_matmul::attn_store(int, int, const float*, const float*) {}
+void npu_matmul::attn_flush() {}
+void npu_matmul::attn_reset() {}
+void npu_matmul::attn_ctx(int, const float*, int, float, int, int, float*, float*, float*) {}
+npu_matmul::matrix_stats npu_matmul::stats(int) const { return {}; }
+void npu_matmul::reset_stats() {}
+void npu_matmul::count_stats(bool) {}
+int npu_matmul::matrices() const { return 0; }
+double npu_matmul::seconds_attn() const { return 0; }
+long long npu_matmul::attn_runs() const { return 0; }
+double npu_matmul::attn_run_bytes() const { return 0; }
+double npu_matmul::seconds() const { return 0; }
+double npu_matmul::seconds_prep() const { return 0; }
+double npu_matmul::seconds_seq() const { return 0; }
+double npu_matmul::seconds_dev() const { return 0; }
+long long npu_matmul::runs() const { return 0; }
+double npu_matmul::weight_bytes() const { return 0; }
+}  // namespace dflash2
+#endif   // !FLM_USE_HRX

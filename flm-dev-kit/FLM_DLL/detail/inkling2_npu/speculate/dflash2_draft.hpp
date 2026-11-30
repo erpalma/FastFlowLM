@@ -79,6 +79,9 @@ public:
     void set_vocab(const std::vector<int>& ids, const std::function<void(int id, float* dst)>& row, bool q4k = false);
     /// \brief the context is empty again
     void reset();
+    /// \brief the context is empty again and the next draft() is at position `pos` (the target ran the tokens before it
+    ///        without taps): draft() then attends to the block only, extend() goes on from `pos`
+    void restart(int pos);
     /// \brief positions whose K/V are known: [0, context_length())
     int context_length() const;
     /// \brief the taps of positions [pos0, pos0 + n) ([n][NTAP][D] fp32, the target's) into the context K/V.

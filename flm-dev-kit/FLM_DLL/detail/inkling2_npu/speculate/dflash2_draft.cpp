@@ -16,7 +16,7 @@
 #include <chrono>
 
 #include "../inkling2_q4nx_file.hpp"
-#include "../../qwen3_5vl_npu/lm_head_q4k.hpp"
+#include "dflash2_q4k.hpp"
 
 namespace dflash2 {
 namespace {
@@ -222,9 +222,9 @@ void drafter::load(const std::string& path) {
     s.filled = s.base = 0;
 }
 
-/// rows [32][ld] (columns c0 .. c0 + 255) -> one FLM q4_k block (4736 B), the fit of qwen3_5vl_lm_head_q4k::q80_to_q4k
+/// rows [32][ld] (columns c0 .. c0 + 255) -> one FLM q4_k block (4736 B), the fit of dflash2_q4k::q80_to_q4k
 static void rows_to_q4k(const float* x0, size_t ld, uint8_t* dst) {
-    namespace hq = qwen3_5vl_lm_head_q4k;
+    namespace hq = dflash2_q4k;
     uint8_t* sc = dst;
     uint8_t* mi = dst + 256;
     uint8_t* qs = dst + 512;
@@ -336,6 +336,10 @@ void drafter::set_backend(matmul_backend* mm) {
 void drafter::reset() {
     p_->filled = p_->base = 0;
     if (p_->be) p_->be->attn_reset();   // drafts must not depend on an earlier request's context
+}
+void drafter::restart(int pos) {
+    p_->filled = p_->base = std::max(0, pos);
+    if (p_->be) p_->be->attn_reset();
 }
 int drafter::context_length() const { return p_->filled; }
 const drafter::phases& drafter::last_phases() const { return p_->ph; }

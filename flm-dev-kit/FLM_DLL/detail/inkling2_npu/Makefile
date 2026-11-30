@@ -87,8 +87,10 @@ endif
 
 # Each source compiles to a flattened object in LIB_DIR so dependency (.d)
 # files are emitted next to the objects and -include picks up header changes.
+# speculate/: the DFlash2 drafter (host part and its NPU matrix products)
 LOCAL_SOURCES = $(wildcard *.cpp)
-OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES))
+SPEC_SOURCES = speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp
+OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES)) $(patsubst speculate/%.cpp,$(LIB_DIR)/%.o,$(SPEC_SOURCES))
 DEPS := $(OBJS:.o=.d)
 
 all: directories $(TARGET)
@@ -100,6 +102,9 @@ directories:
 	mkdir -p $(LIB_DIR)
 
 $(LIB_DIR)/%.o: %.cpp
+	$(CXX) $(CXX_FLAGS) -c -o $@ $<
+
+$(LIB_DIR)/%.o: speculate/%.cpp
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<
 
 $(TARGET): $(OBJS)
@@ -124,7 +129,7 @@ harness: all
 
 # tools/inkling2_e2e_run.cpp: end-to-end DFlash2 speculation on the NPU (target engine + NPU drafter) vs plain decode
 e2e: all
-	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/inkling2_e2e_run tools/inkling2_e2e_run.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp \
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/inkling2_e2e_run tools/inkling2_e2e_run.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 

@@ -1,3 +1,6 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
 /// \file inkling2_caps.hpp
 /// \brief the opt-in ops a verify xclbin's kernel supports, read from the xclbin's key-value metadata (key I2V8_CAPS)
 /// \note decode_switches/build.sh stamps USER:I2V8_CAPS = VERIFY_CAPS of the compiled verify_layer glue (xclbinutil
