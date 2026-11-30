@@ -141,6 +141,11 @@ lmprobe: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
+# tools/inkling2_caps_test.cpp: the verify kernel capability detection (inkling2_caps.hpp), host only; optional FILE=EXPECTED args
+capstest: directories
+	$(CXX) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -o $(BIN_DIR)/i2capstest tools/inkling2_caps_test.cpp
+	$(BIN_DIR)/i2capstest
+
 # tools/inkling2_vision_run.cpp: the image tower against the HF goldens (host path)
 vprobe: directories
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_vision_run tools/inkling2_vision_run.cpp inkling2_vision.cpp inkling2_vision_npu.cpp $(LDFLAGS)

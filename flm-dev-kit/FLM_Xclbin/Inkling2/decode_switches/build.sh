@@ -7,6 +7,7 @@
 # cold_dec, dec_then_lmh, lmh_then_dec in one file (format: ../../../FLM_DLL/detail/inkling2_npu/inkling2_launch.hpp).
 #
 #   build.sh <out dir>        out/: inkling2_decode.switches, decode.xclbin (the decode build the switches are for)
+#   VERIFY=1 build.sh <out dir>  out/: inkling2_verify.switches, verify.xclbin (stamped USER:I2V8_CAPS = the glue's VERIFY_CAPS)
 #
 # As ../switches/build.sh: each app from a copy of its unit plus --aie-generate-txn, the toolchain on PATH.
 set -euo pipefail
@@ -49,7 +50,12 @@ ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$H
 "$WORK/switch_files" --package "$WORK/pkg" --out "$WORK" --apps dec,lmh
 if [ "${VERIFY:-0}" = 1 ]; then
     mv "$WORK/inkling2.switches" "$OUT/inkling2_verify.switches"
-    cp "$WORK/dec/dec.xclbin" "$OUT/verify.xclbin"
+    # the glue's opt-in ops (VERIFY_CAPS) as key-value metadata the host reads (inkling2_caps.hpp); UUID unchanged
+    caps=$(sed -n 's/^constexpr int VERIFY_CAPS = \([0-9][0-9]*\);.*/\1/p' "$WORK/src_dec/kernel/glue.hpp")
+    [ -n "$caps" ] || { echo "build.sh: no VERIFY_CAPS in verify_layer/kernel/glue.hpp" >&2; exit 1; }
+    rm -f "$OUT/verify.xclbin"
+    ${XCLBINUTIL:-xclbinutil} --input "$WORK/dec/dec.xclbin" --key-value "USER:I2V8_CAPS:$caps" --skip-uuid-insertion \
+        --output "$OUT/verify.xclbin" --quiet
 else
     mv "$WORK/inkling2.switches" "$OUT/inkling2_decode.switches"
     cp "$WORK/dec/dec.xclbin" "$OUT/decode.xclbin"

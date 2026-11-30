@@ -64,6 +64,9 @@ constexpr int X_INK = X_VE + 256 + 16;            // the rows' k records as a un
 constexpr int X_SH = X_INK + 512;                 // rescale factors 32 | P as bf16 [8][4] 16 | misc [NR][48]: sinks (4 heads, 0 for the 4th, repeated 8 times) | k dyn 4 | v dyn 4
 constexpr int SH_CV = 0, SH_P = 32, SH_MISC = 48, SH_TAU = 240, X_END = X_SH + 244;
 constexpr int OP_RMS = 16, OP_ATTN = 17, OP_MIX = 18, OP_CTOUT = 19;
+// the opt-in ops this glue supports (bit 0: OP_MIX fl 32, nu-bounded expert-y gather); decode_switches/build.sh stamps it into
+// verify.xclbin (key-value USER:I2V8_CAPS), the host (inkling2_caps.hpp) sends an opt-in op only when its bit is set
+constexpr int VERIFY_CAPS = 1;
 constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;   // the partner's locks
 constexpr int GL_GO = 8, GL_DONE = 9;
 constexpr float EPS = 1e-6f;

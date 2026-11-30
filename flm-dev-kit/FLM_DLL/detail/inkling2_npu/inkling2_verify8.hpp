@@ -36,6 +36,8 @@ public:
     /// \brief run steps `stages` of application j for all 8 rows; false if the run did not complete
     bool run_app(int j, int stages);
     int position() const { return this->p; }
+    /// \brief the opt-in ops of the loaded kernel (inkling2_caps, from the xclbin; 0: only the ops every verify kernel has)
+    uint32_t caps = 0;
 
     // ---- io layout (byte offsets), for tests
     size_t HRT = 0, ZP = 0, XR = 0, PYV = 0, OXR = 0, OYV = 0, STV = 0, EYV = 0, CUV = 0, X8 = 0, NOPU = 0, R8H = 0, DUMP = 0, RYV = 0;

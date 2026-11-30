@@ -7,6 +7,7 @@
 ///        o-proj streams are the decode's): the cores count on exactly these sizes, a mismatch stalls the array.
 
 #include "inkling2_verify8.hpp"
+#include "inkling2_caps.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -166,11 +167,13 @@ void inkling2_verify8::hdr_mix(size_t at, const mix_cfg& C, int t, int rep) {
     int* mh = (int*)(this->io.data() + at);
     memset(mh, 0, 128);
     mh[0] = OP_MIX; mh[1] = C.pre; mh[2] = C.fl; mh[3] = this->p + t; mh[4] = C.S; mh[5] = C.nq; mh[6] = C.om; mh[7] = C.nn; mh[8] = t; mh[9] = rep;
-    if (C.pre == 3) { mh[2] |= 32; mh[10] = 8 * R_ROUNDS; }   // the gather's union slots: all until set_ey()
+    if (C.pre == 3 && (this->caps & inkling2_caps::MIX_NU)) { mh[2] |= 32; mh[10] = 8 * R_ROUNDS; }   // the gather's union slots: all until set_ey()
 }
 // the union slots the A (Z) mix of application j gathers: those of application j - 1's routing when its experts ran in
-// this verify (the slots past it carry weight 0), else all; into the 16 mix headers of j
+// this verify (the slots past it carry weight 0), else all; into the 16 mix headers of j. A kernel without MIX_NU always
+// gathers all 48 (headers untouched)
 int inkling2_verify8::set_ey(int j) {
+    if (!(this->caps & inkling2_caps::MIX_NU)) return 8 * R_ROUNDS;
     const int nu = this->hs.j == j - 1 && this->hs.j >= 0 ? std::clamp(this->hs.nu, 1, 8 * R_ROUNDS) : 8 * R_ROUNDS;
     for (int kind = 0; kind < 2; kind++)
         for (int t = 0; t < NB; t++) ((int*)(this->io.data() + mhv(j, 0, kind, t)))[10] = nu;
@@ -209,6 +212,9 @@ void inkling2_verify8::plan(int nx, std::vector<pchan>& P, std::vector<dchan>& D
 }
 
 inkling2_verify8::inkling2_verify8(npu_xclbin_manager* npu, const std::string& xclbin, inkling2_fused& fused) : F(fused) {
+    const char* why = "";
+    this->caps = inkling2_caps::from_file(xclbin, &why);
+    header_print("inkling2", "verify kernel caps " << this->caps << " (" << why << ")" << ((this->caps & inkling2_caps::MIX_NU) ? "" : ": full expert-y gathers"));
     this->mgr = npu->register_xclbin(xclbin);
     this->app = this->mgr->create_app();
     if (!getenv("INKLING2_AIEBU") || atoi(getenv("INKLING2_AIEBU")) == 0)
@@ -451,7 +457,9 @@ void inkling2_verify8::run_mix(const std::vector<mtask>& T) {
         }
         int b = 0;
         for (const auto& m : k.mm) {
-            if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {2, (uint32_t)m.nu, 12, 96}, {(uint32_t)(48 * 9216), 9216, 768, 1});
+            if (m.ey && !(this->caps & inkling2_caps::MIX_NU))   // all 48 slots of both halves (the kernel without fl 32)
+                s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {1, 96, 12, 96}, {0, 9216, 768, 1});
+            else if (m.ey) s->npu_dma_memcpy_nd(4, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)(m.at / 4)}, {2, (uint32_t)m.nu, 12, 96}, {(uint32_t)(48 * 9216), 9216, 768, 1});
             else { s->npu_dma_memcpy_nd(1, 0, MM2S, IT[k.col], npu_bd_id(b++), ch, {0, 0, 0, (uint32_t)m.at}, {1, 1, 1, (uint32_t)m.n}, {0, 0, 0, 1}); this->bacc += m.n; }
         }
     }
