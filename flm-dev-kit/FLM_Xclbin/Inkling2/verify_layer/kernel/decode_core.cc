@@ -31,10 +31,12 @@
 //                9 nk c + 9 nk - 1, unit u = 16 rows of controller u / 144 as [64 ranks][16 forget | 16 gain] bf16
 //                times g = bf16(P[k][0] + P[k][1]) (fp32 accumulation), out tanh of each; 3 units per y unit
 //   op >= OP_GLUE the partner glue core runs the task (kernel/glue.hpp) on this core's ring and y buffers: the ring
-//                and y indices go to rl, GL_GO starts it, GL_DONE gives the core back
+//                and y indices go to rl, GL_GO starts it, GL_DONE gives the core back (OP_ATTN, row 3: meanwhile this core
+//                scores the cache records for glue_up, kernel/attn_scores.hpp)
 
 #include "aie_kernel_utils.h"
 #include "common.hpp"
+#include "attn_scores.hpp"
 
 static constexpr int UNIT = 4736;
 static constexpr int RING = 3;
@@ -493,6 +495,27 @@ extern "C" __attribute__((minsize)) void decode_core(uint8* w0, uint8* w1, uint8
             rl[1] = yi;
             mem_barrier();
             _lock_release(GL_GO);
+#ifndef HN
+            if (op == attn_sc::OP_ATTN && row == 0) {
+                // glue_up's OP_ATTN: score the cache records (kernel/attn_scores.hpp) once glue_up has filled sc and handed over
+                // the parameters; each unit taken here (W_CONS) is given back by glue_up
+                _lock_acquire(attn_sc::H_GO);
+                mem_barrier();
+                const int P = rl[2], nk = rl[3], ring = rl[4], hr = rl[5];
+                int hw = rl[6], mk = 0;
+                const float* const b = (const float*)sc;
+                for (AIE_LOCK_LOOP_CTR s0 = 0; s0 < nk; s0 += attn_sc::KPU) {
+                    _lock_acquire(W_CONS);
+                    _lock_acquire(attn_sc::M_FREE);
+                    mem_barrier();
+                    attn_sc::score_unit((float*)sc + attn_sc::S_MB + attn_sc::S_SLOT * mk, b, (const bf16*)W[hw], P, s0, nk, ring, hr);
+                    mem_barrier();
+                    _lock_release(attn_sc::M_FULL);
+                    if (++hw == RING) hw = 0;
+                    mk ^= 1;
+                }
+            }
+#endif
             _lock_acquire(GL_DONE);
             mem_barrier();
             wi = rl[0];
