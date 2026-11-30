@@ -9,8 +9,8 @@ DIR is an unpacked package: flm (Linux) or flm.exe (Windows) at its top; new is 
 branch's CI-built engine and kernels, stock (optional) main's package. One server at a time; the steps stop at the
 first failure, so nothing piles up on an NPU that stopped answering:
   1. the new package carries the verify and drafter kernels
-  2. flm pull inkling-2:mini and inkling-2-dflash2:mini (the drafter package has to be published, or be under
-     FLM_MODEL_PATH already)
+  2. flm pull inkling-2:mini and inkling-2-dflash2:mini (the drafter repo is private until release: the runner's
+     Hugging Face token has to read it)
   3. new inkling-2:mini reference (twice, plain + stream); stock's must be identical to it when --stock is given
   4. the kill switches: inkling-2-dflash2:mini with FLM_DISABLE_SPECULATION=1, then with FLM_DFLASH=0, reference
      identical to inkling-2:mini
