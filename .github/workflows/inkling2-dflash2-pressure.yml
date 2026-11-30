@@ -8,6 +8,7 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
+# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a), kill-switch determinism study (--diag 3).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -26,83 +27,10 @@ env:
   BASE_SHA: 2a29fac1fafa02a3dc2ff659d0933663c9b60946
 
 jobs:
-  engines:
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/devkit-engines.yml
-    with:
-      engines: inkling2_npu
-      runtimes: xrt
-
-  xclbins:
-    permissions:
-      contents: read
-      packages: read
-    uses: ./.github/workflows/devkit-xclbins.yml
-    with:
-      mode: changed
-      base: 2a29fac1fafa02a3dc2ff659d0933663c9b60946
-      head: ${{ github.sha }}
-
-  stage:
-    needs: [engines, xclbins]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/script
-            flm-dev-kit/FLM_DLL
-            flm-dev-kit/FLM_Xclbin
-            src/lib
-            src/xclbins
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: devkit-libs-*
-          path: ${{ runner.temp }}/devkit-libs
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.xclbins.outputs.empty != 'true'
-        with:
-          name: devkit-xclbins
-          path: ${{ runner.temp }}/devkit-xclbins
-      - name: Stage
-        env:
-          DEVKIT_KERNEL_MODELS: ${{ needs.xclbins.outputs.bench-models || '[]' }}
-        run: |
-          set -euo pipefail
-          echo "kernel models: ${DEVKIT_KERNEL_MODELS}"
-          args=(--out "${RUNNER_TEMP}/devkit-stage" --head-sha "${GITHUB_SHA}" --base-sha "${BASE_SHA}"
-                --families inkling-2,inkling-2-dflash2 --suites none --product-families "" --new-models "" --runtimes xrt)
-          for dir in "${RUNNER_TEMP}"/devkit-libs/devkit-libs-*; do
-            [ -d "${dir}" ] && args+=(--libs "${dir##*/devkit-libs-}=${dir}")
-          done
-          [ -d "${RUNNER_TEMP}/devkit-xclbins" ] && args+=(--xclbins "${RUNNER_TEMP}/devkit-xclbins")
-          python3 .github/script/ci/devkit_stage.py "${args[@]}"
-          for d in "${RUNNER_TEMP}"/devkit-stage/stage-*; do echo "== ${d##*/}"; cat "$d/devkit-stage.sha256"; done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: devkit-stage-win-xrt
-          path: ${{ runner.temp }}/devkit-stage/stage-win-xrt/
-          retention-days: 7
-          if-no-files-found: error
-
-  package-win:
-    name: Windows XRT
-    needs: stage
-    uses: ./.github/workflows/win-build.yml
-    with:
-      variants: XRT
-      msi: false
-      devkit-stage: true
-
   pressure-win:
     name: Pressure Windows
-    needs: package-win
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 180
+    timeout-minutes: 240
     permissions:
       contents: read
       actions: read
@@ -116,8 +44,10 @@ jobs:
           sparse-checkout: .github/script
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-2717fb9a56fdb4b4e35caac280e39669d9e93823
           path: new
+          run-id: 46468801712
+          github-token: ${{ github.token }}
       - name: Pressure
         shell: powershell
         env:
@@ -132,7 +62,7 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag 3 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

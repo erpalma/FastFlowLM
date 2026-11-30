@@ -54,6 +54,7 @@ def main():
     ap.add_argument("--new", required=True)
     ap.add_argument("--stock")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--diag", type=int, default=0, help="kill-switch determinism study with this many passes")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -71,6 +72,20 @@ def main():
         if not step(f"pull {m}", [flm(a.new), "pull", m], 3600):
             print("RESULT FAIL")
             return 1
+    if a.diag:
+        # the kill-switch determinism study: every phase runs (no stop at a failure), a.diag passes each, answers dumped
+        n = ["--seconds", "0", "--passes", str(a.diag)]
+        res = {}
+        res["base"] = press(a.new, out, "base", BASE, *n, "--ref-out", j("base.json"), "--dump", j("dump_base.json"))
+        for tag, env in (("nospec", ["FLM_DISABLE_SPECULATION=1"]), ("dflash0", ["FLM_DFLASH=0"]),
+                         ("nospec-noverify", ["FLM_DISABLE_SPECULATION=1", "INKLING2_NPU_VERIFY=0"])):
+            ev = [x for e in env for x in ("--server-env", e)]
+            res[tag] = press(a.new, out, tag, TAG, *n, *ev, "--ref-in", j("base.json"), "--expect-identical",
+                             "--dump", j(f"dump_{tag}.json"))
+        print("\n===== diag:", res, flush=True)
+        ok = all(res.values())
+        print("RESULT", "PASS" if ok else "FAIL", flush=True)
+        return 0 if ok else 1
     ok = press(a.new, out, "base", BASE, "--seconds", "0", "--ref-out", j("base.json"))
     if ok and a.stock:
         ok = press(a.stock, out, "stock-base", BASE, "--seconds", "0", "--ref-in", j("base.json"), "--expect-identical")

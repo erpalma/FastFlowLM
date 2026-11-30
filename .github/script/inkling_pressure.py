@@ -238,15 +238,26 @@ def seq_pass(port, reqs, ref, label):
     return failed
 
 
+def first_diff(got, ref):
+    """where two answers' logprob streams split: index, ref's top 3 there, got's top 3 there"""
+    g, r = json.loads(got)[3], json.loads(ref)[3]
+    for i in range(min(len(g), len(r))):
+        if g[i][0] != r[i][0] or g[i][1] != r[i][1]:
+            return f"token {i}: ref {r[i][0]!r} {r[i][1]:.6f} top {r[i][2]} | got {g[i][0]!r} {g[i][1]:.6f} top {g[i][2]}"
+    return f"no logprob split in {min(len(g), len(r))} tokens (lengths {len(r)} / {len(g)})"
+
+
 def run(port, a, reqs, pid=None):
     failed = False
     print(f"server memory at start {mem(pid)}", flush=True)
     ref = {}
-    for rnd in (1, 2):
+    dump = {}
+    for rnd in range(1, a.passes + 1):
         for name, b in reqs:
             t = time.time()
             r1, usage = post(port, b)
             r2 = post_stream(port, b)[0]
+            dump.setdefault(rnd, {})[name] = [r1, r2]
             if rnd == 1:
                 ref[name] = r1
             same = r1 == r2 == ref[name]
@@ -256,7 +267,13 @@ def run(port, a, reqs, pid=None):
                 print(f"  ref{rnd} {name}: {'identical (plain, stream)' if same else 'DIFFERS'} "
                       f"prompt={usage.get('prompt_tokens')} gen={usage.get('completion_tokens')} {time.time() - t:.2f}s "
                       f"{json.loads(r1)[1][:50]!r}", flush=True)
+            if not same:
+                print(f"    plain vs pass 1: {first_diff(r1, ref[name])}", flush=True)
+                print(f"    stream vs pass 1: {first_diff(r2, ref[name])}", flush=True)
+                print(f"    plain vs stream: {'identical' if r1 == r2 else first_diff(r2, r1)}", flush=True)
         print(f"reference pass {rnd} done (failed so far: {failed})", flush=True)
+        if a.dump:
+            json.dump(dump, open(a.dump, "w"))
     if a.ref_out:
         json.dump(ref, open(a.ref_out, "w"))
     if a.ref_in:
@@ -269,6 +286,7 @@ def run(port, a, reqs, pid=None):
                 x, y = json.loads(v), json.loads(other.get(k, json.dumps(["", "", [], []])))
                 f = next(i for i in range(4) if x[i] != y[i])
                 print(f"  vs ref-in {k}: differs in {['reasoning', 'content', 'tool_calls', 'logprobs'][f]}", flush=True)
+                print(f"    {first_diff(v, other[k])}" if k in other else "", flush=True)
         print(f"ref-in: {same}/{len(ref)} requests identical", flush=True)
         if a.expect_identical and same != len(ref):
             failed = True
@@ -305,6 +323,8 @@ def main():
     ap.add_argument("--ref-out")
     ap.add_argument("--ref-in")
     ap.add_argument("--expect-identical", action="store_true")
+    ap.add_argument("--passes", type=int, default=2, help="reference passes (plain + stream each)")
+    ap.add_argument("--dump", help="every pass's answers, JSON {pass: {name: [plain, stream]}}")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--switch-model")
     ap.add_argument("--switch-cycles", type=int, default=3)
