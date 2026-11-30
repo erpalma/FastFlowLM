@@ -153,7 +153,6 @@
                 "xclbin_folder": "Inkling-2-Mini-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2/tree/main",
-                "use_hf_token": true,
                 "ms_url": "https://modelscope.cn/models/amd/Inkling-2-Mini-DFlash2-NPU2",
                 "size": 452816069,
                 "flm_min_version": "1.0.15",

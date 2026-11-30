@@ -7,8 +7,7 @@
 # then the Windows XRT package from that tree. The Windows NPU runner then runs .github/script/inkling_pressure_ci.py:
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
-# The drafter package sits in a private Hugging Face repo until release; this branch marks its catalog entry
-# use_hf_token and token-check fails fast when the runner's token can't read it.
+# Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -27,36 +26,7 @@ env:
   BASE_SHA: 2a29fac1fafa02a3dc2ff659d0933663c9b60946
 
 jobs:
-  # The drafter repo is private until release: fail in seconds, not after the builds, if the runner can't read it.
-  token-check:
-    runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 5
-    steps:
-      - name: Hugging Face token reaches the drafter repo
-        shell: powershell
-        run: |
-          $token = $null; $source = $null
-          foreach ($name in 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN') {
-            $v = [Environment]::GetEnvironmentVariable($name)
-            if (-not $token -and $v -and $v.Trim()) { $token = $v.Trim(); $source = "env $name" }
-          }
-          $files = @()
-          if ($env:HF_TOKEN_PATH) { $files += $env:HF_TOKEN_PATH }
-          if ($env:HF_HOME) { $files += (Join-Path $env:HF_HOME 'token') }
-          $files += (Join-Path $env:USERPROFILE '.cache\huggingface\token')
-          foreach ($f in $files) {
-            if (-not $token -and (Test-Path $f)) { $token = (Get-Content -Raw $f).Trim(); $source = "file $f" }
-          }
-          if (-not $token) { throw "runner $env:RUNNER_NAME has no Hugging Face token (HF_TOKEN, HF_TOKEN_PATH, HF_HOME\token, ~\.cache\huggingface\token)" }
-          Write-Host "runner $env:RUNNER_NAME token from $source"
-          $url = 'https://huggingface.co/api/models/FastFlowLM/Inkling-2-Mini-DFlash2-NPU2/tree/main'
-          try {
-            $r = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers @{ Authorization = "Bearer $token" }
-            Write-Host "drafter repo readable (HTTP $($r.StatusCode))"
-          } catch { throw "token from $source cannot read FastFlowLM/Inkling-2-Mini-DFlash2-NPU2: $($_.Exception.Message)" }
-
   engines:
-    needs: token-check
     permissions:
       contents: read
       packages: read
@@ -66,7 +36,6 @@ jobs:
       runtimes: xrt
 
   xclbins:
-    needs: token-check
     permissions:
       contents: read
       packages: read
