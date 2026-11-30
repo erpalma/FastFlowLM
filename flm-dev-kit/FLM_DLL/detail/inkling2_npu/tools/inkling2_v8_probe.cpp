@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
         printf("app %2d (layer %2d slot %2d %s%s):", j, I.il, I.slot, I.glob ? "global" : "swa", I.starts ? ", starts" : "");
         const auto t0 = std::chrono::steady_clock::now();
         const double moe0 = V.t_by[32];
+        double st0[6];
+        for (int k = 0; k < 6; k++) st0[k] = V.t_by[order[k]];
         if (getenv("V8_CHAIN")) {
             if (!V.run_app(j, stages)) { printf(" RUN FAILED\n"); return 3; }
         } else
@@ -189,7 +191,10 @@ int main(int argc, char** argv) {
             }
             printf(" h=%016llx", (unsigned long long)h);
         }
-        printf(" | %.1f ms (moe %.2f)\n", ms, V.t_by[32] - moe0);
+        printf(" | %.1f ms (moe %.2f)", ms, V.t_by[32] - moe0);
+        if (getenv("V8_STAGE_MS"))   // each step's run time (start .. completion)
+            for (int k = 0; k < 6; k++) if (stages & order[k]) printf(" %s %.3f", name[k], V.t_by[order[k]] - st0[k]);
+        printf("\n");
         if (getenv("V8_R3")) grab(j, g1[j]);
         fflush(stdout);
     }

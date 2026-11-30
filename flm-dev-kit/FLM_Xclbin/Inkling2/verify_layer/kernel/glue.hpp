@@ -33,6 +33,7 @@
 #include "aie_kernel_utils.h"
 #include "common.hpp"
 #include "router_math.hpp"
+#include "attn_scores.hpp"
 
 #ifndef GLUE_NAME
 #error "define GLUE_NAME and GLUE_UP before including glue.hpp"
@@ -40,6 +41,7 @@
 
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 namespace {
+using namespace attn_sc;   // NR, KPU, HSZ, DH, REL_EXT, NEG, OP_ATTN, the partner's scratch layout and locks
 constexpr int UNIT = 4736;
 constexpr int RING = 3;
 constexpr int X_OFF = 128;
@@ -47,13 +49,14 @@ constexpr int Y_UNIT = 96;
 // OP_ATTN's stream: units 0 .. 12 header, the 4 rows' q / gate, the 4 rows' A blocks; then the slot's region: static (2 units),
 // rel bias (bf16 [2 halves][1024 rows (distance 1023 - row)][8], 7 units of 37 tiles), the conv ring (1 unit), the cache
 // records (KPU per unit: K as [16 chunks of 8 dims][KPU records][8] bf16, then V as [KPU records][128] bf16)
-constexpr int NR = 4, U_ST = 13, U_RB = 15, U_RING = 22, U_REC = 23, KPU = 8, HSZ = 4128;
+constexpr int U_ST = 13, U_RB = 15, U_RING = 22, U_REC = 23;
 // OP_MIX scratch in a (floats)
 constexpr int DM = 2304, M_T = 5 * DM, M_SC = M_T + 768;   // states + cur, a 768 chunk, scalars (64)
 // OP_ATTN scratch in a (floats)
-constexpr int X_RB = 16;                          // rel bias per half: 8 zero rows (distances >= 1024), then the 1024 rows (bf16 x 8)
-constexpr int X_QB = X_RB + 2 * HSZ;              // q as bf16 [NR][3][hi, lo][128]
-constexpr int X_RR = X_QB + NR * 384;             // r as bf16 [NR][3][hi, lo][32] (16 used)
+// (the rel bias, q and r are in b, kernel/attn_scores.hpp: their space here holds the setup temporaries and O)
+constexpr int X_RB = 16;
+constexpr int X_QB = X_RB + 2 * HSZ;
+constexpr int X_RR = X_QB + NR * 384;
 constexpr int X_GF = X_RR + NR * 96;              // sigmoid(gate) as bf16 [NR][384]
 constexpr int X_ST = X_GF + NR * 192;             // per row: P V [3][128] | max [8][4] | sum [8][4]; before: raw k v rows, k taps, scratch
 constexpr int ST_M = 384, ST_L = 416, ST_ROW = 448;
@@ -63,15 +66,16 @@ constexpr int X_VE = X_KE + 256;                  // the rows' v records, bf16 [
 constexpr int X_INK = X_VE + 256 + 16;            // the rows' k records as a unit (K layout, 128 B aligned for qk_dot), v taps before
 constexpr int X_SH = X_INK + 512;                 // rescale factors 32 | P as bf16 [8][4] 16 | misc [NR][48]: sinks (4 heads, 0 for the 4th, repeated 8 times) | k dyn 4 | v dyn 4
 constexpr int SH_CV = 0, SH_P = 32, SH_MISC = 48, SH_TAU = 240, X_END = X_SH + 244;
-constexpr int OP_RMS = 16, OP_ATTN = 17, OP_MIX = 18, OP_CTOUT = 19;
-// the opt-in ops this glue supports (bit 0: OP_MIX fl 32, nu-bounded expert-y gather); decode_switches/build.sh stamps it into
+constexpr int OP_RMS = 16, OP_MIX = 18, OP_CTOUT = 19;
+// the opt-in ops this glue supports (bit 0: OP_MIX fl 32, nu-bounded expert-y gather; bit 1: OP_ATTN header [7] = 1 + the rows
+// whose q k glue_up computes, the rest on the partner core (0: 1 row)); decode_switches/build.sh stamps it into
 // verify.xclbin (key-value USER:I2V8_CAPS), the host (inkling2_caps.hpp) sends an opt-in op only when its bit is set
-constexpr int VERIFY_CAPS = 1;
+constexpr int VERIFY_CAPS = 3;
 constexpr int W_PROD = 0, W_CONS = 1, Y_PROD = 2, Y_CONS = 3;   // the partner's locks
 constexpr int GL_GO = 8, GL_DONE = 9;
 constexpr float EPS = 1e-6f;
-constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG2E = 1.44269504088896341f, NEG = -1e30f;
-constexpr int DH = 128, NREL = 16, REL_EXT = 1024;
+constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG2E = 1.44269504088896341f;
+constexpr int NREL = 16;
 
 #if GLUE_UP
 inline void p_acquire(int id) { _up_lock_acquire(id); }
@@ -351,74 +355,6 @@ __attribute__((noinline)) void copy32(uint8* __restrict d, const uint8* __restri
     for (int i = 0; i < n; i += 32) aie::store_v(d + i, aie::load_v<32>(s + i));
 }
 #endif
-// the dots of the 8 rows of n [8 rows][8 dims] bf16 tiles t (64 lanes each) with dims 8 n0 .. 8 (n0 + n) of the 3
-// heads' q (bf16 hi at q + 2 qs c, lo qs after): native 64-lane bf16 macs on q chunks broadcast to every row, then the
-// sums over each row's 8 lanes -> [8 rows][4 (head, 0)]
-// q chunk ch of x (8 bf16) on every row of a [8][8] tile
-__attribute__((always_inline)) aie::vector<bf16, 64> q_rows(const bf16* x, int ch) {
-    const aie::vector<bf16, 32> h =
-        aie::vector<int32, 16>(::broadcast_elem_128(aie::load_v<32>(x + 32 * (ch >> 2)).cast_to<int32>(), ch & 3)).cast_to<bf16>();
-    return aie::concat(h, h);
-}
-// the sums over each row's 8 lanes of [8 rows][8 dims]
-__attribute__((always_inline)) aie::vector<float, 8> row_sums(v64accfloat acc) {
-    const aie::vector<float, 64> x = aie::accum<accfloat, 64>(acc).to_vector<float>();
-    const auto [x0, x1] = aie::interleave_unzip(x.extract<32>(0), x.extract<32>(1), 4);
-    const v32 y = aie::add(x0, x1);
-    const auto [y0, y1] = aie::interleave_unzip(y.extract<16>(0), y.extract<16>(1), 2);
-    const v16 z = aie::add(y0, y1);
-    const auto [z0, z1] = aie::interleave_unzip(z.extract<8>(0), z.extract<8>(1), 1);
-    return aie::add(z0, z1);
-}
-// the [8 rows][4 (head, 0)] dots out of the 3 heads' [8 rows][8 dims] accumulators
-__attribute__((noinline)) v32 dots_out(v64accfloat s0, v64accfloat s1, v64accfloat s2) {
-    const auto [a0, a1] = aie::interleave_zip(row_sums(s0), row_sums(s1), 1);
-    const auto [b0, b1] = aie::interleave_zip(row_sums(s2), aie::zeros<float, 8>(), 1);
-    const auto [c0, c1] = aie::interleave_zip(aie::concat(a0, a1), aie::concat(b0, b1), 2);
-    return aie::concat(c0, c1);
-}
-__attribute__((noinline)) v32 rows_dot(const bf16* q, int qs, const bf16* t, int n0, int n, int ts) {   // U: t unaligned (rows of 16 B), the chunks one half (2 HSZ bf16) apart
-    v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
-    AIE_LOOP_MIN_ITERATION_COUNT(2)
-    for (int i = 0; i < n; i++) {
-        const int ch = n0 + i;
-        const aie::vector<bf16, 64> kk = aie::load_unaligned_v<64>(t + ts * i, 8);
-        s0 = ::mac_elem_64(kk, q_rows(q, ch), s0);
-        s1 = ::mac_elem_64(kk, q_rows(q + 2 * qs, ch), s1);
-        s2 = ::mac_elem_64(kk, q_rows(q + 4 * qs, ch), s2);
-        s0 = ::mac_elem_64(kk, q_rows(q + qs, ch), s0);
-        s1 = ::mac_elem_64(kk, q_rows(q + 3 * qs, ch), s1);
-        s2 = ::mac_elem_64(kk, q_rows(q + 5 * qs, ch), s2);
-    }
-    return dots_out(s0, s1, s2);
-}
-// rows_dot of a unit's K (aligned, the 16 chunks 64 bf16 apart) with q (hi, lo rows DH apart)
-__attribute__((noinline)) v32 qk_dot(const bf16* __restrict q, const bf16* __restrict t) {
-    v64accfloat s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0;
-    for (int h = 0; h < DH / 16; h++) {
-        const bf16* qg = q + 32 * (h >> 1);
-        const aie::vector<int32, 16> q0 = aie::load_v<32>(qg).cast_to<int32>(), q1 = aie::load_v<32>(qg + DH).cast_to<int32>(),
-                                     q2 = aie::load_v<32>(qg + 2 * DH).cast_to<int32>(), q3 = aie::load_v<32>(qg + 3 * DH).cast_to<int32>(),
-                                     q4 = aie::load_v<32>(qg + 4 * DH).cast_to<int32>(), q5 = aie::load_v<32>(qg + 5 * DH).cast_to<int32>();
-        AIE_LOOP_UNROLL_FULL
-        for (int c = 0; c < 2; c++) {
-            const int e = 2 * (h & 1) + c;
-            const aie::vector<bf16, 64> kk = aie::load_v<64>(t + 64 * (2 * h + c));
-            auto qr = [&](aie::vector<int32, 16> x) __attribute__((always_inline)) {
-                const aie::vector<bf16, 32> y = aie::vector<int32, 16>(::broadcast_elem_128(x, e)).cast_to<bf16>();
-                return aie::concat(y, y);
-            };
-            s0 = ::mac_elem_64(kk, qr(q0), s0);
-            s1 = ::mac_elem_64(kk, qr(q2), s1);
-            s2 = ::mac_elem_64(kk, qr(q4), s2);
-            s0 = ::mac_elem_64(kk, qr(q1), s0);
-            s1 = ::mac_elem_64(kk, qr(q3), s1);
-            s2 = ::mac_elem_64(kk, qr(q5), s2);
-        }
-    }
-    return dots_out(s0, s1, s2);
-}
-
 // 2^t in bf16: n = t rounded, 2^(t - n) to degree 3 (error 1e-4) with bf16 products (t - n as hi + lo in the
 // last), then n added to the exponent
 __attribute__((always_inline)) aie::vector<bf16, 32> exp2_p(v32 t) {
@@ -434,28 +370,6 @@ __attribute__((always_inline)) aie::vector<bf16, 32> exp2_p(v32 t) {
     const b32 qb = q.to_vector<bf16>();
     q = aie::mac(aie::mac(acc32(aie::broadcast<float, 32>(0.999924481f)), fh, qb), fl, qb);
     return acc32(aie::add(q.to_vector<float>().cast_to<int32>(), aie::upshift(n, 23)).cast_to<float>()).to_vector<bf16>();
-}
-
-// the rel bias (both halves) of the 8 records whose rows are row .. row + 7 of the table: [8 records][4 heads]
-inline v32 bias_win(const bf16* rt, const bf16* rb, int row) { return rows_dot(rb, 32, rt + 8 * (8 + row), 0, 2, 2 * HSZ); }
-
-// the rel bias tv of the records s0 .. s0 + 7 of the cache for row u (position P + u), and the mask of their invalid lanes
-__attribute__((noinline)) uint32_t bias_lanes(const float* a, int P, int u, int s0, int nk, int ring, v32& tv) {
-    const bf16* rt = (const bf16*)(a + X_RB);
-    const bf16* rb = (const bf16*)(a + X_RR) + 192 * u;
-    const int a0 = ring ? ((P - 1 - s0) & (REL_EXT - 1)) + 1 : P - s0, d0 = a0 + u;
-    uint32_t m = ~0u;   // a full unit, no ring wrap in it and every age (a0 - k) in the table: all lanes valid
-    if (s0 + KPU > nk || (ring && (a0 < KPU || d0 >= REL_EXT))) {
-        m = 0;
-        for (int k = 0; k < KPU && s0 + k < nk; k++) {
-            const int age = ring ? ((P - 1 - s0 - k) & (REL_EXT - 1)) + 1 : P - s0 - k;   // P - the key's position
-            if (!ring || age + u < REL_EXT) m |= 15u << (4 * k);
-        }
-    }
-    tv = d0 - (KPU - 1) >= REL_EXT ? aie::zeros<float, 32>() : bias_win(rt, rb, REL_EXT - 1 - d0);
-    // the ring wraps in this unit: the records after it are the oldest, their distances start at 1024 + u
-    if (ring && a0 < KPU) tv = aie::select(tv, bias_win(rt, rb, -1 - u - a0), aie::mask<32>::from_uint32(~0u << (4 * a0)));
-    return ~m;
 }
 
 // the tail of attn_unit (no calls, so its constants stay in registers): p = 2^(s - m) for the scores at sh + SH_CV, the sum,
@@ -485,10 +399,10 @@ __attribute__((noinline)) void attn_tail(float* st, float* sh, const bf16* v, in
     }
 }
 
-// online softmax of a row (state st) over one unit of records (K in u, V in v, nrec of them), scores in log2 units, tv the
-// rel bias, the lanes of im masked; P V into the row's accumulators
-__attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, const bf16* u, const bf16* v, v32 tv, uint32_t im, int nrec) {
-    const v32 sc = aie::select(aie::add(qk_dot(qb, u), tv), aie::broadcast<float, 32>(NEG), aie::mask<32>::from_uint32(im));
+// online softmax of a row (state st) over one unit of records (K in u, V in v, nrec of them), scores in log2 units: s0 the rel
+// bias with the invalid lanes NEG, plus (own) q k (NEG + q k = NEG); P V into the row's accumulators
+__attribute__((noinline)) void attn_unit(float* st, float* sh, const bf16* qb, const bf16* u, const bf16* v, v32 s0, int own, int nrec) {
+    const v32 sc = own ? aie::add(qk_dot(qb, u), s0) : s0;
     const v32 mx = aie::max(over_records<true>(sc), aie::load_v<32>(st + ST_M));
     if (!aie::gt(mx, aie::add(aie::load_v<32>(st + ST_M), 8.0f)).empty()) rescale(st, sh, mx);
     aie::store_v(sh + SH_CV, sc);   // (rescale's factors are dead here)
@@ -565,7 +479,7 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
 #if GLUE_UP
     if (op == OP_ATTN) {   // (OP_RMS is not used by the verify batch: dropped for program memory)
 
-        const int P = a1, glob = h[2], nk = h[4], ring = h[5], g = h[6];
+        const int P = a1, glob = h[2], nk = h[4], ring = h[5], g = h[6], hr = h[7] >= 1 && h[7] <= NR + 1 ? h[7] - 1 : 1;
         float* const sh = a + X_SH;
         aie::store_v(sh + SH_TAU, aie::load_v<4>((const float*)h + 8));   // the rows' log scales: the header is given back below
         float* const qt = a + X_RB;            // setup temporaries in the rel bias' place: q / gate rows, the A row, the static block
@@ -596,26 +510,26 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
             float* q = qt + 768 * u;
             vmul(q, sw, 384);
             const v16 vtau = fmul(aie::broadcast<float, 16>(glob ? sh[SH_TAU + u] : 1.0f), LOG2E);
-            clip_split(q, DH, QK_CLIP, fmul(vtau, 0.08838834764831845f), (bf16*)(a + X_QB + 384 * u), DH);
+            clip_split(q, DH, QK_CLIP, fmul(vtau, 0.08838834764831845f), (bf16*)(b + S_QB) + 768 * u, DH);
             for (int c = 0; c < 384; c += 16) {
                 const v16 e = exp_f32(aie::max(aie::min(aie::neg(aie::load_v<16>(q + 384 + c)), 80.0f), -80.0f));
                 aie::store_v((bf16*)(a + X_GF + 192 * u) + c, aie::accum<accfloat, 16>(inv_f32(aie::add(e, 1.0f))).to_vector<bf16>());
             }
             float* r = rr + 48 * u;
             vmul(r, sw + 384, 48);
-            clip_split(r, NREL, REL_CLIP, vtau, (bf16*)(a + X_RR + 96 * u), 32);
+            clip_split(r, NREL, REL_CLIP, vtau, (bf16*)(b + S_RR) + 192 * u, 32);
         }
         // the rel bias, its pad rows zero
         {
             const v16 z = aie::zeros<float, 16>();
-            aie::store_v(a + X_RB, z);
-            aie::store_v(a + X_RB + 16, z);
-            aie::store_v(a + X_RB + HSZ, z);
-            aie::store_v(a + X_RB + HSZ + 16, z);
+            aie::store_v(b + S_RB, z);
+            aie::store_v(b + S_RB + 16, z);
+            aie::store_v(b + S_RB + HSZ, z);
+            aie::store_v(b + S_RB + HSZ + 16, z);
         }
         unit(U_RB);
-        read((uint8*)(a + X_RB + 32), 16384);
-        read((uint8*)(a + X_RB + HSZ + 32), 16384);
+        read((uint8*)(b + S_RB + 32), 16384);
+        read((uint8*)(b + S_RB + HSZ + 32), 16384);
         // the conv: rows P + u - 3 .. P + u - 1 (the ring, or the rows of this pass), then row u's raw k, v
         unit(U_RING);
         read((uint8*)(a + X_RING), 1024 * 4);
@@ -650,20 +564,30 @@ extern "C" void GLUE_NAME(uint8* w0, uint8* w1, uint8* w2, float* y0, float* y1,
                 aie::store_v(st + ST_L + c, aie::broadcast<float, 16>(1.0f));
             }
         }
-        // the cache, once for the 4 rows
-        for (int s0 = 0; s0 < nk; s0 += KPU) {
-            unit(U_REC + s0 / KPU);
-            for (int u = 0; u < NR; u++) {
-                v32 tv;
-                const uint32_t im = bias_lanes(a, P, u, s0, nk, ring, tv);
-                attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_QB + 384 * u), (const bf16*)cur, (const bf16*)cur + DH * KPU, tv, im, KPU);
-            }
+        // the cache, once for the 4 rows (unit U_REC on): the partner core scores each unit into a mailbox slot (kernel/attn_scores.hpp)
+        // and takes the unit (W_CONS); here q k of rows < hr, the softmax and P V, then the unit back (W_PROD)
+        give();   // the conv ring's unit
+        rl[2] = P; rl[3] = nk; rl[4] = ring; rl[5] = hr; rl[6] = wi;
+        mem_barrier();
+        p_release(H_GO);
+        int mk = 0;
+        for (AIE_LOCK_LOOP_CTR s0 = 0; s0 < nk; s0 += KPU) {
+            p_acquire(M_FULL);
+            mem_barrier();
+            const bf16* const ku = (const bf16*)W[wi];
+            const float* const mb = b + S_MB + S_SLOT * mk;
+            for (int u = 0; u < NR; u++)
+                attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(b + S_QB) + 768 * u, ku, ku + DH * KPU, aie::load_v<32>(mb + 32 * u), u < hr, KPU);
+            mem_barrier();
+            p_release(M_FREE);
+            give();
+            mk ^= 1;
         }
-        give();
         // the rows of this pass
         for (int u = 0; u < NR; u++)
-            attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(a + X_QB + 384 * u), (const bf16*)(a + X_INK), (const bf16*)(a + X_VE),
-                      bias_win((const bf16*)(a + X_RB), (const bf16*)(a + X_RR) + 192 * u, REL_EXT - 1 - u), ~((1u << (4 * (u + 1))) - 1), NR);
+            attn_unit(a + X_ST + ST_ROW * u, sh, (const bf16*)(b + S_QB) + 768 * u, (const bf16*)(a + X_INK), (const bf16*)(a + X_VE),
+                      aie::select(bias_win((const bf16*)(b + S_RB), (const bf16*)(b + S_RR) + 192 * u, REL_EXT - 1 - u), aie::broadcast<float, 32>(NEG),
+                                  aie::mask<32>::from_uint32(~((1u << (4 * (u + 1))) - 1))), 1, NR);
         // O = acc / l * sigmoid(gate), bf16
         for (int u = 0; u < NR; u++) {
             float* st = a + X_ST + ST_ROW * u;

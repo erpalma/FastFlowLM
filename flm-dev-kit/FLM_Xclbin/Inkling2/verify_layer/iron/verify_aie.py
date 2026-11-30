@@ -32,7 +32,7 @@ RING = 3             # units in flight per core
 Y_UNIT = 96          # floats: one row group (3 row blocks)
 X_MAX = 3072         # bf16: the widest input (o proj)
 STACK = 5120         # bytes: decode_core frame
-GLUE_A, GLUE_B = 15060, 32   # floats: the scratch buffers of a glue_up core (OP_ATTN's arena X_END in kernel/glue.hpp; b unused)
+GLUE_A = 15060      # floats: glue_up's arena (OP_ATTN's X_END in kernel/glue.hpp); its b is the partner's sc (kernel/attn_scores.hpp)
 GLUE_STACK = 5120    # bytes: glue_up's stack (the arena takes the rest of the 64 KB)
 GLUE_DN_A, GLUE_DN_B = 12352, 32   # floats: of a glue_dn core (OP_MIX: 5 states of 2304, a 768 chunk, scalars)
 GU = 1152            # floats: the gate / up rows of an expert half
@@ -80,10 +80,11 @@ def stream_core(ct, unit_ty, y_ty, rl_ty, fn, sc, scp, tk, row):
     return w, y, rl
 
 
-def glue_core(ct, partner, fn, obj, na, nb, stack=STACK):
+def glue_core(ct, partner, fn, obj, na, nb, stack=STACK, b=None):
     w, y, rl = partner
     a = aie.buffer(ct.tile, np.ndarray[(na,), np.dtype[np.float32]], name=f"ga_{ct.row}_{ct.col}")
-    b = aie.buffer(ct.tile, np.ndarray[(nb,), np.dtype[np.float32]], name=f"gb_{ct.row}_{ct.col}")
+    if b is None:
+        b = aie.buffer(ct.tile, np.ndarray[(nb,), np.dtype[np.float32]], name=f"gb_{ct.row}_{ct.col}")
 
     @aie.core(ct.tile, stack_size=stack, **core_link_kwargs(obj))
     def core_body():
@@ -168,16 +169,16 @@ def design():
             sc_ty = np.ndarray[(SC_BYTES,), np.dtype[np.uint8]]
             rl_ty = np.ndarray[(RLW,), np.dtype[np.int32]]
             args = [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, rl_ty, T.i32(), rl_ty]
-            def glue_args(na, nb):
-                return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]],
-                                                         np.ndarray[(nb,), np.dtype[np.float32]]]
+            def glue_args(na, b_ty):
+                return [unit_ty] * RING + [y_ty] * 2 + [rl_ty, np.ndarray[(na,), np.dtype[np.float32]], b_ty]
 
             def ext(name, ty):
                 return aie.external_func(name, ty, link_with=f"{name}.o") if NEW_LINK_API else aie.external_func(name, ty)
             fn = ext("decode_core", args)
             tk_ty = np.ndarray[(TK,), np.dtype[np.int32]]
             fn_hn = ext("decode_core_hn", [unit_ty] * RING + [y_ty] * 2 + [sc_ty, sc_ty, tk_ty, T.i32(), rl_ty])
-            glue_fn = {"glue_up": ext("glue_up", glue_args(GLUE_A, GLUE_B)), "glue_dn": ext("glue_dn", glue_args(GLUE_DN_A, GLUE_DN_B))}
+            glue_fn = {"glue_up": ext("glue_up", glue_args(GLUE_A, sc_ty)),
+                       "glue_dn": ext("glue_dn", glue_args(GLUE_DN_A, np.ndarray[(GLUE_DN_B,), np.dtype[np.float32]]))}
             hub = CT[HUB_ROW][HUB_COL]
             hub_tk = hub_core(hub)
             for j in range(COLS):
@@ -188,6 +189,10 @@ def design():
                 aie.lock(CT[1][j].tile, lock_id=5, init=0)   # HB_H3: row 4 wrote its half
                 aie.lock(CT[1][j].tile, lock_id=6, init=1)   # HB_C2: row 3 took the whole h
                 aie.lock(CT[1][j].tile, lock_id=7, init=1)   # HB_C3: row 4 took the whole h
+                # OP_ATTN's cache scores, row 3 core -> glue_up through a mailbox of 2 slots in sc_3 (kernel/attn_scores.hpp)
+                aie.lock(CT[1][j].tile, lock_id=10, init=0)  # M_FULL: slots scored
+                aie.lock(CT[1][j].tile, lock_id=11, init=2)  # M_FREE: slots glue_up is done with
+                aie.lock(CT[1][j].tile, lock_id=12, init=0)  # H_GO: glue_up filled sc_3 and wrote the parameters
                 for r in range(STREAM_ROWS):
                     tk = hub_tk if (j == HUB_COL and r == 1) else None
                     st = CT[1 + r][j]
@@ -195,7 +200,7 @@ def design():
                     connect_dma(IT[j], st, r, 1)
                     connect_dma(st, IT[j], 0, r)
                     if r == 0:
-                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, GLUE_B, GLUE_STACK)
+                        glue_core(CT[0][j], partner, glue_fn["glue_up"], "glue_up.o", GLUE_A, 0, GLUE_STACK, b=scb[0])
                     elif j != HUB_COL:
                         glue_core(CT[3][j], partner, glue_fn["glue_dn"], "glue_dn.o", GLUE_DN_A, GLUE_DN_B)
             for j in range(COLS):
