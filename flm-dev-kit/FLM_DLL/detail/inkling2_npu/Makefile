@@ -105,6 +105,10 @@ $(LIB_DIR)/%.o: %.cpp
 $(TARGET): $(OBJS)
 	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
 
+# tools/dflash2_mm_probe.cpp: the drafter's NPU matrix products on the real weights (needs the verify overlay's xclbin)
+mmprobe: directories
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/dflash2_mm_probe tools/dflash2_mm_probe.cpp speculate/dflash2_matmul.cpp $(LDFLAGS)
+
 # The engine-level harness (tools/inkling2_engine_run.cpp): reference prompts through the
 # causal_lm interface, plus the saved-state checks. tools/inkling2_host_run.cpp drives the
 # host model alone.
@@ -113,6 +117,7 @@ harness: all
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_host_run tools/inkling2_host_run.cpp inkling2_host.cpp
+	$(CXX) $(CXX_FLAGS) -I. -o $(BIN_DIR)/dflash2_spec_run tools/dflash2_spec_run.cpp inkling2_host.cpp speculate/dflash2_draft.cpp speculate/dflash2_matmul.cpp speculate/dflash2_lmhead.cpp $(LDFLAGS)
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/inkling2_spec_run tools/inkling2_spec_run.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -linkling2_npu -lq4_npu_eXpress $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
@@ -158,7 +163,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(DEPS)
-.PHONY: all clean directories harness probe fprobe v8probe lmprobe vprobe
+.PHONY: all clean directories mmprobe harness probe fprobe v8probe lmprobe vprobe
 
 else
 

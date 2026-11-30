@@ -1508,6 +1508,18 @@ void lm_head(const weights& w, const float* x, float* logits) {
     for (int i = 0; i < VOCAB; i++) logits[i] = SOFTCAP * std::tanh(full[i] / SOFTCAP);
 }
 
+void lm_head_raw(const weights& w, const float* x, int T, float* logits) {
+    std::vector<float> full((size_t)T * VOCAB_PAD);
+    qmm({{w.lm_head, x, D, T, full.data(), VOCAB_PAD}});
+    for (int t = 0; t < T; t++) std::memcpy(logits + (size_t)t * VOCAB, full.data() + (size_t)t * VOCAB_PAD, VOCAB * sizeof(float));
+}
+
+void embed_token(const weights& w, int id, float* out) {
+    float e[D];
+    bf16_to_f32(e, w.embed + (size_t)id * D, D);
+    rms_norm(out, e, w.embed_norm, D);
+}
+
 // =============================================================================
 // model
 // =============================================================================
