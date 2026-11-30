@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--diag", type=int, default=0, help="kill-switch determinism study with this many passes")
     ap.add_argument("--diag2", type=int, default=0, help="long-prompt empty-answer study with this many passes")
+    ap.add_argument("--diag3", type=int, default=0, help="NaN-locating study (INKLING2_NAN_CHECK=1) with this many passes")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -74,6 +75,17 @@ def main():
         if not step(f"pull {m}", [flm(a.new), "pull", m], 3600):
             print("RESULT FAIL")
             return 1
+    if a.diag3:
+        # the diag engine logs the first non-finite value of each prefill stage (NANCHK lines in the server log)
+        ok = press(a.new, out, "nan", BASE, "--seconds", "0", "--passes", str(a.diag3), "--only", "text3414,text3433,text3425",
+                   "--server-env", "INKLING2_NAN_CHECK=1", "--server-env", "FLM_LOG_RAW_OUTPUT=1", "--dump", j("dump_nan.json"))
+        for f in glob.glob(os.path.join(out, "server-*.log")):
+            hits = [l for l in open(f, errors="replace") if l.startswith("NANCHK") and "detections so far 0" not in l]
+            print(f"\n===== {os.path.basename(f)}: {len(hits)} NANCHK lines", flush=True)
+            for l in hits[:200]:
+                print(l.rstrip(), flush=True)
+        print("RESULT", "PASS" if ok else "FAIL", flush=True)
+        return 0 if ok else 1
     if a.diag2:
         # empty-answer study on inkling-2:mini, prompts past the 2048-row SWA ring only: every phase runs, raw output logged
         n = ["--seconds", "0", "--passes", str(a.diag2), "--only", LONG, "--server-env", "FLM_LOG_RAW_OUTPUT=1"]

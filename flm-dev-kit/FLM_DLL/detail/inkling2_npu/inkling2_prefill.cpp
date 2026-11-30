@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 
+#include "inkling2_nancheck.hpp"
 #include "inkling2_npu_attn.hpp"
 #include "inkling2_npu_mm.hpp"
 
@@ -309,6 +310,15 @@ bool inkling2_prefill::attn_in(int il, const float* xq, const float* xk, const f
         this->npu_n[one ? 0 : 1]++;
     }
     Ln.ay.sync_range_from_device_exact(0, (size_t)cov * ycols * sizeof(u16));
+    if (inkling2_nan::on()) {   // DIAG
+        uint32_t base = 0;
+        for (const auto& p : parts) {
+            const uint32_t np = pad768(p.n);
+            inkling2_nan::npu16(one ? "attn_in1" : "attn_in3", il, T, (int)p.row0, raw(Ln.ay) + (size_t)cov * base, T, (int)p.n, np,
+                                [&] { Ln.ay.sync_range_from_device_exact(0, (size_t)cov * ycols * sizeof(u16)); });
+            base += np;
+        }
+    }
     this->t[14] += since(ts);
     // y of part i: [cov][pad768(n_i)] at cov * (columns before it)
     struct dst {
@@ -381,6 +391,9 @@ bool inkling2_prefill::attn_out(int il, const float* O, int T, float* y, bf16_ro
         this->npu_n[2]++;
     }
     Ln.ay.sync_range_from_device_exact(0, (size_t)cov * NPAD_D * sizeof(u16));
+    if (inkling2_nan::on())   // DIAG
+        inkling2_nan::npu16("attn_out", il, T, -1, raw(Ln.ay), T, D, NPAD_D,
+                            [&] { Ln.ay.sync_range_from_device_exact(0, (size_t)cov * NPAD_D * sizeof(u16)); });
     this->t[14] += since(ts);
     if (view) *view = {raw(Ln.ay), NPAD_D};
     else {
@@ -421,6 +434,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     row0[NE] = (uint32_t)rows;
     const size_t cap = expert_rows(T);
     assert(rows <= cap);
+    if (inkling2_nan::on()) inkling2_nan::f32("exp_in", il, T, -1, x, T, D, D);   // DIAG
     this->reserve(this->ex, bfp::bytes(cap, DIN) / 2);
     this->reserve(this->ea, bfp::bytes(cap, DIN_DOWN) / 2);
     this->reserve(this->ey, cap * NPAD_D);
@@ -563,7 +577,13 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         this->t[5] += since(t);
         const auto [r0, r1] = range(g);
         this->egu.sync_range_from_device_exact(r0 * NPAD_D * sizeof(u16), (r1 - r0) * NPAD_D * sizeof(u16));
+        if (inkling2_nan::on())   // DIAG: t0 = the group, row = expert row
+            for (int i = e0[g]; i < e0[g + 1]; i++)
+                if (const int e = ord[i]; count[e])
+                    inkling2_nan::npu16("egu", il, T, g * 1000 + e, raw(this->egu) + (size_t)row0[e] * NPAD_D, count[e], 2 * FF, NPAD_D,
+                                        [&, a0 = (size_t)r0, a1 = (size_t)r1] { this->egu.sync_range_from_device_exact(a0 * NPAD_D * sizeof(u16), (a1 - a0) * NPAD_D * sizeof(u16)); });
         const auto U = units(g);
+        const int grp = g;   // DIAG
         #pragma omp parallel for schedule(dynamic, 4)
         for (int64_t i = 0; i < (int64_t)U.size(); i++) {
             const auto [e, r] = U[i];
@@ -581,6 +601,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
                     _mm512_storeu_ps(a + c, situ16(load_bf16x16(g + gi), load_bf16x16(g + gi + 32)));
                 }
                 src[j] = a;
+                if (inkling2_nan::on()) inkling2_nan::f32("situ", il, T, grp * 1000 + e, a, 1, FF, FF);   // DIAG
             }
             pack_unit(bytes_of(this->ea), DIN_DOWN, e, r, src, FF);
         }
@@ -642,6 +663,11 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         this->t[6] += since(t);
         const auto [r0, r1] = range(g);
         this->ey.sync_range_from_device_exact(r0 * NPAD_D * sizeof(u16), (r1 - r0) * NPAD_D * sizeof(u16));
+        if (inkling2_nan::on())   // DIAG
+            for (int i = e0[g]; i < e0[g + 1]; i++)
+                if (const int e = ord[i]; count[e])
+                    inkling2_nan::npu16("ey", il, T, g * 1000 + e, raw(this->ey) + (size_t)row0[e] * NPAD_D, count[e], D, NPAD_D,
+                                        [&, a0 = (size_t)r0, a1 = (size_t)r1] { this->ey.sync_range_from_device_exact(a0 * NPAD_D * sizeof(u16), (a1 - a0) * NPAD_D * sizeof(u16)); });
         accumulate(g);
         this->t[7] += since(t);
     };
@@ -677,6 +703,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         }
     if (prev >= 0) finish(prev);
     if (first_sum) std::fill(out, out + (size_t)T * D, 0.0f);
+    if (inkling2_nan::on()) inkling2_nan::f32("exp_out", il, T, -1, out, T, D, D);   // DIAG
     this->t[9] += since(t0);
     mark("combined");
     if ((il == trace_il || trace_il == -2)) {
@@ -793,6 +820,22 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
     this->reserve(Ln.att_kv, 2 * half);
     this->reserve(Ln.att_tab, at::TAB_SIZE);
     uint8_t* kv = (uint8_t*)raw(Ln.att_kv);
+    if (inkling2_nan::on()) {   // DIAG: the cache rows read, the new K V Q R, the sinks
+        for (int r = 0; r < q0; r++) {
+            const int p = F + r;
+            const size_t row = (size_t)(ring ? p % ring : p) * KVD;
+            if (inkling2_nan::b16("att_kcache", il, T, p0, Kc + row, 1, KVD, KVD) ||
+                inkling2_nan::b16("att_vcache", il, T, p0, Vc + row, 1, KVD, KVD)) {
+                std::fprintf(stderr, "NANCHK   cache row of position %d (ring %d window %d F %d q0 %d)\n", p, ring, window, F, q0);
+                break;
+            }
+        }
+        inkling2_nan::f32("att_k", il, T, p0, K, T, KVD, KVD);
+        inkling2_nan::f32("att_v", il, T, p0, V, T, KVD, KVD);
+        inkling2_nan::f32("att_q", il, T, p0, Q, T, QD, QD);
+        inkling2_nan::f32("att_r", il, T, p0, R, T, NH * NREL, NH * NREL);
+        inkling2_nan::f32("att_sink", il, T, p0, sinks, T, NH, NH);
+    }
     // head-major bfp16 tiles of 16 keys, so the shim reads each kv window as one contiguous run
     #pragma omp parallel for schedule(static)   // flat: MSVC's OpenMP 2.0 ignores collapse
     for (int it = 0; it < Le / 16 * NKV; it++) {
@@ -860,6 +903,9 @@ bool inkling2_prefill::attention(int il, int p0, int T, const float* Q, const fl
     }
     this->t[11] += since(t0);
     Ln.att_o.sync_range_from_device_exact(0, (size_t)(Le - Lb) * QD * sizeof(u16));
+    if (inkling2_nan::on())   // DIAG
+        inkling2_nan::npu16(window ? "att_npu_swa" : "att_npu_glob", il, T, p0, raw(Ln.att_o) + (size_t)(q0 - Lb) * QD, T, QD, QD,
+                            [&] { Ln.att_o.sync_range_from_device_exact(0, (size_t)(Le - Lb) * QD * sizeof(u16)); });
     // O = sigmoid(G) * attention
     #pragma omp parallel for schedule(static)
     for (int t = 0; t < T; t++) {

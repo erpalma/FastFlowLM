@@ -32,6 +32,7 @@
 #include <omp.h>
 #endif
 
+#include "inkling2_nancheck.hpp"
 #include "inkling2_pool.hpp"
 #include "inkling2_q4nx_file.hpp"
 #include "nlohmann/json.hpp"
@@ -1089,6 +1090,8 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
     if (tr) decode_trace(slot, "in", cur->data(), D);
     const bool split = s.offload && T >= split_min();
     auto t_all = std::chrono::steady_clock::now();
+    const bool nc = inkling2_nan::on() && T > 8;   // DIAG
+    if (nc) inkling2_nan::f32("layer_in", il, T, p0, cur->data(), T, D, D);
     // the first layer of a block starts a new residual stream; the old one joins the blocks (the FFN mix sees it)
     const bool starts = ip % BLOCK == 0;
     std::vector<act> fblocks = blocks;
@@ -1195,6 +1198,14 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
                  {L.rel, xq, D, n, R.data(), NH * NREL},
                  {L.gate, xq, D, n, Gt.data(), QD}});
         lap(P_PROJ);
+        if (nc) {   // DIAG
+            inkling2_nan::f32("norm_q", il, n, t0, xq, n, D, D);
+            if (!npu_in) {
+                inkling2_nan::f32("proj_q", il, n, t0, Q.data(), n, QD, QD);
+                inkling2_nan::f32("proj_k", il, n, t0, K.data(), n, KVD, KVD);
+                inkling2_nan::f32("proj_v", il, n, t0, V.data(), n, KVD, KVD);
+            }
+        }
         dense_mm(sinks.data(), L.sink_proj, NH, D, xq, n);
         std::vector<float> dk, dv;
         if (global) {
@@ -1210,6 +1221,10 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         convolve(V.data(), n, KVD, L.v_conv, global ? dv.data() : nullptr, cs + CONV_V, npu_in ? &pv[2] : nullptr);
         signal(O_CONV);
         lap(P_CONV);
+        if (nc) {   // DIAG
+            inkling2_nan::f32("conv_k", il, n, t0, K.data(), n, KVD, KVD);
+            inkling2_nan::f32("conv_v", il, n, t0, V.data(), n, KVD, KVD);
+        }
 
         // clip / norm and log scaling
         #pragma omp parallel for schedule(static)
@@ -1285,6 +1300,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             }
         }
         lap(P_X_GATE);
+        if (nc) inkling2_nan::f32(npu_attention ? "attn_o_npu" : "attn_o_host", il, n, t0, O.data(), n, QD, QD);   // DIAG
         if (tr) decode_trace(slot, "o", O.data(), QD);
         float* yr = y->data() + (size_t)t0 * D;
         bf16_rows yv;
@@ -1299,6 +1315,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         convolve(yr, n, D, L.attn_conv, nullptr, cs + CONV_ATTN, npu_out ? &yv : nullptr);
         signal(O_ACONV);
         lap(P_CONV);
+        if (nc) inkling2_nan::f32("oproj_conv", il, n, t0, yr, n, D, D);   // DIAG
         if (!starts) {
             float* r = res->data() + (size_t)t0 * D;
             const float* a = inpSA->data() + (size_t)t0 * D;
@@ -1317,6 +1334,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         #pragma omp parallel for schedule(static)
         for (int t = 0; t < n; t++) rms_norm(xr + (size_t)t * D, x->data() + (size_t)t * D, L.ffn_norm, D);
         if (tr) decode_trace(slot, "xf", xr, D);
+        if (nc) inkling2_nan::f32("xf", il, n, t0, xr, n, D, D);   // DIAG
         lap(P_NORM);
     };
 
@@ -1371,12 +1389,14 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
     trace_slot = slot;
     moe(f->data(), xf->data(), T, L, il, s.offload);
     if (tr) decode_trace(slot, "moe", f->data(), D);
+    if (nc) inkling2_nan::f32("moe", il, T, p0, f->data(), T, D, D);   // DIAG
     tp = std::chrono::steady_clock::now();
     convolve(f->data(), T, D, L.ffn_conv, nullptr, cs + CONV_FFN);
     prof_lap(tp, P_CONV);
     #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < (int64_t)TD; i++) (*f)[i] += (*res)[i];
     prof_lap(tp, P_X_RES);
+    if (nc) inkling2_nan::f32("layer_out", il, T, p0, f->data(), T, D, D);   // DIAG
     if (tr) decode_trace(slot, "out", f->data(), D);
     return f;
 }
@@ -1836,6 +1856,12 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     if (decode_trace && T == 1) decode_trace(NSLOT, "final", x->data(), D);
     lm_head(w, x->data(), logits);
     prof_lap(tp, P_LMHEAD);
+    if (inkling2_nan::on() && T > 8) {   // DIAG: one line per prompt step with logits
+        const int k = inkling2_nan::hits().load();
+        const bool bad = inkling2_nan::f32("logits", -1, T, p0, logits, 1, VOCAB, VOCAB);
+        std::fprintf(stderr, "NANCHK step p0 %d T %d logits %s, detections so far %d\n", p0, T, bad ? "NONFINITE" : "ok", k);
+        std::fflush(stderr);
+    }
 }
 
 }  // namespace inkling2_host

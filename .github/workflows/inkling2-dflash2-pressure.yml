@@ -8,7 +8,8 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
-# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a), long-prompt empty-answer study (--diag2 10).
+# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a) with this branch's inkling2_npu.dll (the
+# INKLING2_NAN_CHECK diag engine), NaN-locating study (--diag3 20, about 26 min).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -27,17 +28,27 @@ env:
   BASE_SHA: 2a29fac1fafa02a3dc2ff659d0933663c9b60946
 
 jobs:
+  engines:
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-engines.yml
+    with:
+      engines: inkling2_npu
+      runtimes: xrt
+
   pressure-win:
     name: Pressure Windows
+    needs: engines
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 240
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
     steps:
       - name: Clean workspace
         shell: powershell
-        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, pressure-out
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, libs, pressure-out
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -48,6 +59,15 @@ jobs:
           path: new
           run-id: 46468801712
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-libs-win-xrt
+          path: libs
+      - name: Diag engine
+        shell: powershell
+        run: |
+          Get-FileHash new\inkling2_npu.dll, libs\inkling2_npu.dll | Format-Table Hash, Path
+          Copy-Item -Force libs\inkling2_npu.dll new\inkling2_npu.dll
       - name: Pressure
         shell: powershell
         env:
@@ -62,7 +82,7 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag2 10 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag3 20 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
