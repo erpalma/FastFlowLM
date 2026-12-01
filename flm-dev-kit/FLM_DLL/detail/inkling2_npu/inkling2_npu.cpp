@@ -7,7 +7,6 @@
 #include "inkling2_vision_npu.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -99,11 +98,6 @@ void inkling2_npu::Impl::make_fused() {
             this->npu, utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "decode.xclbin"),
             this->model.w(), src, this->MAX_L);
         this->fused->sync_all = false;
-        if (const char* e = std::getenv("INKLING2_DEC_CHECK"); e && e[0] == '1') {   // DIAG
-            this->fused->diag_on = true;
-            this->fused->diag_snapshot();
-            header_print("inkling2", "DIAG: decode NaN check on");
-        }
     } catch (const std::exception& e) {
         header_print_r("FLM", std::string("inkling2: decode on the host (") + e.what() + ")");
         return;
@@ -136,177 +130,76 @@ void inkling2_npu::Impl::decode_npu(int id) {
         this->on_device = true;
         this->dev_ids.clear();
     }
-    this->fused->begin_token(id);
-    if (!this->fused->run_token()) {
-        // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
-        header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+    for (int attempt = 0;; attempt++) {
+        this->fused->begin_token(id);
+        if (!this->fused->run_token()) {
+            // the device is suspect: the host replays the device's tokens and runs this one; decode stays on the host
+            header_print_r("FLM", "inkling2: an NPU decode run did not complete; decode continues on the host");
+            this->fused.reset();
+            this->on_device = false;
+            if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
+            this->dev_ids.clear();
+            this->model.run(&id, 1, this->logits_f32.data());
+            return;
+        }
+        if (this->fused->lm_on_npu()) {
+            this->fused->logits(this->logits_f32.data());
+        } else {
+            const uint16_t* x = this->fused->x_out();
+            this->fused_x.resize(D);
+            for (int c = 0; c < D; c++) {
+                const uint32_t u = (uint32_t)x[c] << 16;
+                std::memcpy(&this->fused_x[c], &u, 4);
+            }
+            lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
+        }
+        if (!sick_output(this->fused->x_out(), 1, this->logits_f32.data(), VOCAB_PAD, 1)) break;
+        if (attempt == 0) {
+            header_print_r("FLM", "inkling2: an NPU decode token came out non-finite; the weights are bound again and it reruns");
+            this->recover_npu();
+            continue;
+        }
+        // still sick: the host (caught up by recover_npu) runs this token; decode stays on the host
+        header_print_r("FLM", "inkling2: the NPU decode is still non-finite after a recovery; decode continues on the host");
+        this->lmh8.reset();
+        this->v8.reset();
+        this->v8_active = false;
         this->fused.reset();
         this->on_device = false;
-        if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
         this->dev_ids.clear();
         this->model.run(&id, 1, this->logits_f32.data());
         return;
     }
-    if (this->fused->lm_on_npu()) {
-        this->fused->logits(this->logits_f32.data());
-    } else {
-        const uint16_t* x = this->fused->x_out();
-        this->fused_x.resize(D);
-        for (int c = 0; c < D; c++) {
-            const uint32_t u = (uint32_t)x[c] << 16;
-            std::memcpy(&this->fused_x[c], &u, 4);
-        }
-        lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
-    }
-    if (this->fused->diag_on && this->decode_diag(id)) return;
     this->fused->end_token();
     this->dev_ids.push_back(id);
 }
 
-// DIAG (pressure branch only): sick decode logits (non-finite, or pinned at -SOFTCAP: softcap's exp16 clamp maps a NaN
-// lm_head output to exactly -SOFTCAP, a flat vector whose argmax is token 0) or a non-finite x -> where (lm_head or
-// decode, host state, device state), then a retry on the NPU from a fresh load (first device token only), then the host;
-// true if it took the token
-bool inkling2_npu::Impl::decode_diag(int id) {
-    auto nonfin = [](const float* f, int n) {
-        int k = 0;
-        for (int i = 0; i < n; i++) {
+bool inkling2_npu::Impl::sick_output(const uint16_t* x, int rows, const float* logits, size_t ld, int stride) {
+    // bit tests: -ffast-math folds isfinite away
+    for (size_t i = 0; i < (size_t)rows * D; i++)
+        if ((x[i] & 0x7F80u) == 0x7F80u) return true;
+    for (int t = 0; t < rows; t++) {
+        const float* f = logits + (size_t)t * ld;
+        int pinned = 0, n = 0;
+        for (int c = 0; c < VOCAB; c += stride, n++) {
             uint32_t u;
-            std::memcpy(&u, f + i, 4);
-            k += (u & 0x7F800000u) == 0x7F800000u;
+            std::memcpy(&u, f + c, 4);
+            if ((u & 0x7F800000u) == 0x7F800000u) return true;
+            pinned += f[c] <= -SOFTCAP;
         }
-        return k;
-    };
-    auto pinned = [](const float* f, int n) {
-        int k = 0;
-        for (int i = 0; i < n; i++) k += f[i] <= -SOFTCAP;
-        return k;
-    };
-    auto xbad = [this] {
-        const uint16_t* x = this->fused->x_out();
-        int k = 0;
-        for (int c = 0; c < D; c++) k += (x[c] & 0x7F80u) == 0x7F80u;
-        return k;
-    };
-    // INKLING2_DEC_CHECK_FORCE=1 (a local test of the path): the first check and the first two retries count as sick
-    static int force = [] { const char* e = std::getenv("INKLING2_DEC_CHECK_FORCE"); return e && e[0] == '1' ? 3 : 0; }();
-    auto sick = [&](const float* f, int xb) {
-        if (force > 0) return force-- > 0;
-        return nonfin(f, VOCAB) > 0 || pinned(f, VOCAB) > VOCAB / 2 || xb > 0;
-    };
-    const int bad = nonfin(this->logits_f32.data(), VOCAB), pin = pinned(this->logits_f32.data(), VOCAB), xb = xbad();
-    if (!sick(this->logits_f32.data(), xb)) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    const int pos = this->fused->position(), p0 = this->fused->loaded_at();
-    std::fprintf(stderr, "DECCHK token at position %d (device loaded at %d, %zu device tokens since): logits %d non-finite, %d at -SOFTCAP, x %d non-finite, lm_head %s\n",
-                 pos, p0, this->dev_ids.size(), bad, pin, xb, this->fused->lm_on_npu() ? "npu" : "host");
-    if (xb == 0 && this->fused->lm_on_npu()) {
-        // x is finite: the host's lm_head on the same x tells the NPU lm_head from the decode
-        const uint16_t* x = this->fused->x_out();
-        std::vector<float> xf(D), lg(VOCAB_PAD);
-        for (int c = 0; c < D; c++) {
-            const uint32_t u = (uint32_t)x[c] << 16;
-            std::memcpy(&xf[c], &u, 4);
-        }
-        lm_head(this->model.w(), xf.data(), lg.data());
-        std::fprintf(stderr, "DECCHK host lm_head on the device x: logits %d non-finite, %d at -SOFTCAP\n", nonfin(lg.data(), VOCAB),
-                     pinned(lg.data(), VOCAB));
+        if (2 * pinned > n) return true;
     }
-    // the host state the device was loaded from
-    {
-        std::vector<u16> r(KVD);
-        std::vector<float> cs((size_t)(NCONV - 1) * CONV_CH);
-        int rows = 0, slots = 0, convs = 0, fs = -1, fq = -1;
-        for (int s = 0; s < NSLOT; s++) {
-            const bool g = is_global(slot_layer(s));
-            int n = 0;
-            for (int q = g ? 0 : std::max(0, p0 - SWA); q < p0; q++)
-                for (int v = 0; v < 2; v++) {
-                    this->model.slot_row(s, q, v != 0, r.data());
-                    bool b = false;
-                    for (int c = 0; c < KVD; c++) b |= (r[c] & 0x7F80u) == 0x7F80u;
-                    if (b) {
-                        if (fs < 0) fs = s, fq = q;
-                        n++;
-                    }
-                }
-            rows += n;
-            slots += n != 0;
-            this->model.slot_conv(s, cs.data());
-            convs += nonfin(cs.data(), (int)cs.size()) != 0;
-        }
-        std::fprintf(stderr, "DECCHK host state: %d non-finite K/V rows in %d slots (first slot %d q %d), %d slots with non-finite conv state\n",
-                     rows, slots, fs, fq, convs);
-    }
-    std::fprintf(stderr, "DECCHK device: %s\n", this->fused->diag_regions(this->model, pos + 1).c_str());
-    if (this->dev_ids.empty()) {
-        // the same token again from a fresh load (the controller weights resent too): plainly, then after the shared
-        // weight buffers are synced to the device, then after a prefill run per layer (each takes its layer's weight
-        // buffer as a run argument; the decode reads them by device address only)
-        auto retry = [&](const char* what) {
-            this->fused->diag_resync();
-            this->fused->load_state(this->model);
-            this->fused->begin_token(id);
-            const bool ran = this->fused->run_token();
-            int bad2 = -1, pin2 = -1, xb2 = -1;
-            bool sick2 = true;
-            if (ran) {
-                xb2 = xbad();
-                if (this->fused->lm_on_npu()) this->fused->logits(this->logits_f32.data());
-                else {
-                    const uint16_t* x = this->fused->x_out();
-                    this->fused_x.resize(D);
-                    for (int c = 0; c < D; c++) {
-                        const uint32_t u = (uint32_t)x[c] << 16;
-                        std::memcpy(&this->fused_x[c], &u, 4);
-                    }
-                    lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
-                }
-                bad2 = nonfin(this->logits_f32.data(), VOCAB);
-                pin2 = pinned(this->logits_f32.data(), VOCAB);
-                sick2 = sick(this->logits_f32.data(), xb2);
-            }
-            std::fprintf(stderr, "DECCHK retry on the NPU %s: %s, logits %d non-finite, %d at -SOFTCAP, x %d non-finite\n", what,
-                         ran ? "ran" : "DID NOT COMPLETE", bad2, pin2, xb2);
-            return ran ? (sick2 ? 1 : 0) : 2;   // 0 good, 1 still sick, 2 did not complete
-        };
-        int r = retry("(plain)");
-        if (r == 1) {
-            const auto ts = std::chrono::steady_clock::now();
-            this->fused->diag_resend_src();
-            std::fprintf(stderr, "DECCHK weight buffers synced to the device (%.0f ms)\n",
-                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
-            r = retry("(after the weight sync)");
-        }
-        if (r == 1 && this->prefill) {
-            const auto ts = std::chrono::steady_clock::now();
-            const int T = 64;
-            std::vector<float> O((size_t)T * QD, 0.0f), y((size_t)T * D);
-            int done = 0;
-            {
-                inkling2_array_lock array(this->prefill->switched());
-                for (int il = 0; il < NL; il++) done += this->prefill->attn_out(il, O.data(), T, y.data(), nullptr) ? 1 : 0;
-            }
-            std::fprintf(stderr, "DECCHK prefill o-projection run on %d of %d layers (%.0f ms, output %d non-finite)\n", done, NL,
-                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(), nonfin(y.data(), (int)y.size()));
-            r = retry("(after a prefill run per layer)");
-        }
-        if (r == 0) {
-            std::fprintf(stderr, "DECCHK device after the retry: %s\n", this->fused->diag_regions(this->model, pos + 1).c_str());
-            this->fused->end_token();
-            this->dev_ids.push_back(id);
-            return true;
-        }
-        if (r == 2) this->fused.reset();
-    }
-    // the host takes the token (replaying the device's); the device reloads at the next token
-    this->on_device = false;
+    return false;
+}
+
+void inkling2_npu::Impl::recover_npu() {
+    inkling2_array_lock array(this->prefill->switched());
     if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
     this->dev_ids.clear();
-    this->model.run(&id, 1, this->logits_f32.data());
-    std::fprintf(stderr, "DECCHK host run: logits %d non-finite, %d at -SOFTCAP (%.0f ms in the check)\n",
-                 nonfin(this->logits_f32.data(), VOCAB), pinned(this->logits_f32.data(), VOCAB), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return true;
+    this->prefill->rebind_weights();
+    this->fused->load_state(this->model);
+    this->on_device = true;
+    if (this->v8) this->v8->mirror_ok = false;
 }
 
 void inkling2_npu::Impl::make_v8() {
@@ -328,7 +221,7 @@ void inkling2_npu::Impl::make_v8() {
     }
 }
 
-bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
+bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits, bool retry) {
     if (!this->v8_tried) this->make_v8();
     if (!this->v8 || !this->fused) return false;
     if (!this->on_device) {
@@ -378,6 +271,22 @@ bool inkling2_npu::Impl::verify_npu(const int* ids, float* logits) {
     this->lmh8->finish(logits, VOCAB_PAD);
     for (int t = 0; t < VERIFY_ROWS; t++)
         for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)t * VOCAB_PAD + c] = -1e30f;
+    if (sick_output((const uint16_t*)(this->v8->io_data() + this->v8->XZV), VERIFY_ROWS, logits, VOCAB_PAD, 16)) {
+        if (!retry) {
+            header_print_r("FLM", "inkling2: an NPU verify came out non-finite; the weights are bound again and it reruns");
+            this->recover_npu();
+            return this->verify_npu(ids, logits, true);
+        }
+        // still sick: the host (caught up by recover_npu) verifies; decode stays on the host
+        header_print_r("FLM", "inkling2: the NPU verify is still non-finite after a recovery; verify and decode continue on the host");
+        this->lmh8.reset();
+        this->v8.reset();
+        this->v8_active = false;
+        this->fused.reset();
+        this->on_device = false;
+        this->dev_ids.clear();
+        return false;
+    }
     const auto T3 = now();
     if (this->taps.on()) {
         std::vector<float> tp((size_t)VERIFY_ROWS * NTAP * D);

@@ -2150,7 +2150,7 @@ static int moe8_test(int nu, int rounds, int iters) {
 }
 
 // bfp16ebs8 blocks of 8 bf16 (9 B: the largest exponent, 8 int8 mantissas; value q 2^(e - 133)), as the AIE converts under
-// conv_even (the encoder of the SmolVLA operands)
+// conv_even (the same encoding as the other bfp16 packers in the dev kit)
 static void bfp_enc8(uint8_t* out, const uint16_t* v) {
     int ex[8], mx = 0;
     for (int i = 0; i < 8; i++) { ex[i] = (v[i] >> 7) & 0xFF; if (ex[i] > mx) mx = ex[i]; }

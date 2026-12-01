@@ -8,10 +8,10 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
-# Diagnostic revision: diag2's prompts on inkling-2:mini, 10 passes per runner (about 25 min): shards 1-2 the released
-# v1.0.14 Windows package as shipped (stock), shards 3-4 the package of run 46468801712 (commit 2717fb9a) with this
-# branch's inkling2_npu.dll and the decode NaN probe on (INKLING2_DEC_CHECK=1: non-finite decode logits -> host / device
-# state checks, an NPU retry from a fresh load, then the host; logits pinned at -SOFTCAP = NaN lm_head output).
+# Fix revision: diag2's prompts, 8 passes per runner (about 20 min), the package of run 46468801712 (commit 2717fb9a,
+# the same kernel sources as this branch) with this branch's inkling2_npu.dll: shards 1-2 inkling-2:mini (fix), shards
+# 3-4 inkling-2-dflash2:mini (fixspec). The engine reruns a non-finite NPU decode token or verify after binding every
+# layer's weight buffer to a run again; the server logs count the recoveries, the answers must have no empty one.
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -46,10 +46,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { shard: 1, arm: probe }
-          - { shard: 2, arm: probe }
-          - { shard: 3, arm: probe }
-          - { shard: 4, arm: probe }
+          - { shard: 1, arm: fix }
+          - { shard: 2, arm: fix }
+          - { shard: 3, arm: fixspec }
+          - { shard: 4, arm: fixspec }
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 40
     permissions:
@@ -64,14 +64,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/script
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.arm == 'probe'
+        if: matrix.arm != 'stock'
         with:
           name: fastflowlm-windows-2717fb9a56fdb4b4e35caac280e39669d9e93823
           path: new
           run-id: 46468801712
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.arm == 'probe'
+        if: matrix.arm != 'stock'
         with:
           name: devkit-libs-win-xrt
           path: libs
@@ -84,8 +84,8 @@ jobs:
           Expand-Archive -Force stock.zip new
           Remove-Item stock.zip
           if (-not (Test-Path new\flm.exe)) { throw "no flm.exe in the v1.0.14 package" }
-      - name: Diag engine
-        if: matrix.arm == 'probe'
+      - name: Branch engine
+        if: matrix.arm != 'stock'
         shell: powershell
         run: |
           Get-FileHash new\inkling2_npu.dll, libs\inkling2_npu.dll | Format-Table Hash, Path

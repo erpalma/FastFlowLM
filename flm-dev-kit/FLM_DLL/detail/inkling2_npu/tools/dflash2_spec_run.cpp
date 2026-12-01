@@ -343,7 +343,7 @@ static int spec(int argc, char** argv) {
         else lmh = std::make_unique<dflash2::npu_lm_head8>(npu_mgr(), x, m.w().lm_head);
         std::printf("target lm_head on the NPU, 8 rows per pass (%s%s), set up %.2f s\n", sw && sw[0] ? "warm-switch guest, " : "", x, since(t));
     }
-    // DFLASH2_VOCAB=<id list>: the drafter sees only these vocabulary rows (pruned-head experiment; verify keeps all)
+    // DFLASH2_VOCAB=<id list>: the drafter sees only these vocabulary rows (the shipped draft_vocab.txt is such a list; verify keeps all)
     std::vector<char> vkeep;
     if (const char* vf = std::getenv("DFLASH2_VOCAB"); vf && vf[0]) {
         vkeep.assign(VOCAB, 0);

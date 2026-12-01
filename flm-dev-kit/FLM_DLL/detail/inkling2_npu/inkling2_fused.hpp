@@ -155,18 +155,7 @@ public:
     float dk_down = 0, dk_up = 0, dk_out = 0;
     long dk_off = 0, dk_far = 0, dk_el = 0;
 
-    // DIAG (pressure branch only, INKLING2_DEC_CHECK=1): the device's attention regions, controller and layer weights
-    // and the shared weight buffers against what the host loaded; one summary line each
-    bool diag_on = false;
-    void diag_snapshot();
-    std::string diag_regions(const inkling2_host::model& m, int p_end);
-    void diag_resync();   // controller and layer weights back to the device
-    void diag_resend_src();   // the shared weight buffers (read by device address, no run argument) synced to the device
-    int loaded_at() const { return this->pos0; }
-
 private:
-    std::vector<uint8_t> snap_cw, snap_lw, snap_head;   // at construction / at load_state
-    std::vector<uint64_t> snap_src;                      // the shared weight buffers' sums at construction
     void sync_range(size_t at, size_t n);
     static size_t mix_pb(const mix_cfg& C);
     static size_t mix_bb(const mix_cfg& C);

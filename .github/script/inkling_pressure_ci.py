@@ -70,19 +70,23 @@ def main():
     off = "--serve-args=--prefix-slots 0"
 
     if a.diag5:
-        # one arm, empty answers counted; the probe's DECCHK lines (server log) printed
-        if not step(f"pull {BASE}", [flm(a.new), "pull", BASE], 3600):
-            print("RESULT FAIL")
-            return 1
+        # one arm, empty answers counted; the probe's DECCHK lines and the recovery lines (server log) printed. Arms:
+        # stock / probe / fix on inkling-2:mini, fixspec on inkling-2-dflash2:mini (the NPU verify)
+        model = TAG if a.arm == "fixspec" else BASE
+        for m in ((BASE, TAG) if model == TAG else (BASE,)):
+            if not step(f"pull {m}", [flm(a.new), "pull", m], 3600):
+                print("RESULT FAIL")
+                return 1
         ev = ["--server-env", "FLM_LOG_RAW_OUTPUT=1"] + (["--server-env", "INKLING2_DEC_CHECK=1"] if a.arm == "probe" else [])
-        ok = press(a.new, out, a.arm, BASE, "--seconds", "0", "--passes", str(a.diag5), "--only", LONG, *ev,
+        ok = press(a.new, out, a.arm, model, "--seconds", "0", "--passes", str(a.diag5), "--only", LONG, *ev,
                    "--dump", j(f"dump_{a.arm}.json"))
         d = json.load(open(j(f"dump_{a.arm}.json"))) if os.path.exists(j(f"dump_{a.arm}.json")) else {}
         ans = [r for p in d.values() for pr in p.values() for r in pr]
         empty = sum(1 for r in ans if not any(json.loads(r)[:3]))
         for f in glob.glob(os.path.join(out, "server-*.log")):
             hits = [l for l in open(f, errors="replace")
-                    if l.startswith("DECCHK") or "did not complete" in l or "ERT_CMD_STATE" in l or "continues on the host" in l]
+                    if l.startswith("DECCHK") or "did not complete" in l or "ERT_CMD_STATE" in l or "continues on the host" in l
+                    or "non-finite" in l]
             print(f"\n===== {os.path.basename(f)}: {len(hits)} probe / fallback lines", flush=True)
             for l in hits[:300]:
                 print(l.rstrip(), flush=True)
