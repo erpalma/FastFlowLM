@@ -21,6 +21,10 @@
 #include "inkling2_npu_attn.hpp"
 #include "inkling2_npu_mm.hpp"
 
+#if !defined(FLM_USE_HRX)
+#include "launch/txn/elf.hpp"
+#endif
+
 using namespace inkling2_host;
 namespace mm = inkling2_npu_mm;
 namespace bfp = inkling2_bfp16;
@@ -122,6 +126,14 @@ inkling2_prefill::inkling2_prefill(npu_xclbin_manager* npu, const std::string& x
         this->app_gu.push_back(this->mgr->create_app());
         this->app_dn.push_back(this->mgr->create_app());
     }
+#if !defined(FLM_USE_HRX)
+    // every layer's dispatches are new instruction streams: their ELFs written directly (~7x faster than aiebu),
+    // INKLING2_AIEBU=1 keeps aiebu
+    if (!std::getenv("INKLING2_AIEBU") || std::atoi(std::getenv("INKLING2_AIEBU")) == 0)
+        for (auto* apps : {&this->app_gu, &this->app_dn})
+            for (auto& a : *apps)
+                a.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+#endif
 }
 
 inkling2_prefill::~inkling2_prefill() { this->report(); }

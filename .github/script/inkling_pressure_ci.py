@@ -77,19 +77,18 @@ def main():
             print("RESULT FAIL")
             return 1
     if a.diag4:
-        # the empty-answer prompts, 8 tokens each (the non-finite prefill shows from the first one), on one runner: the old
-        # unlocked kernel builds, then the fix
-        n = ["--seconds", "0", "--passes", str(a.diag4), "--only", "text3414,text3433,text3425", "--gen", "8",
-             "--server-env", "FLM_LOG_RAW_OUTPUT=1"]
+        # diag2's prompts and answer length (where the empty answers showed), on one runner: the old unlocked aiebu kernel
+        # builds, then the fix
+        n = ["--seconds", "0", "--passes", str(a.diag4), "--only", LONG, "--server-env", "FLM_LOG_RAW_OUTPUT=1"]
         res, cnt = {}, {}
-        for tag, env in (("unlocked", ["INKLING2_BUILD_LOCK=0"]), ("locked", []),):
+        for tag, env in (("unlocked", ["INKLING2_BUILD_LOCK=0", "INKLING2_AIEBU=1"]), ("locked", []),):
             ev = [x for e in env for x in ("--server-env", e)]
             res[tag] = press(a.new, out, tag, BASE, *n, *ev, "--dump", j(f"dump_{tag}.json"))
             d = json.load(open(j(f"dump_{tag}.json"))) if os.path.exists(j(f"dump_{tag}.json")) else {}
             ans = [r for p in d.values() for pr in p.values() for r in pr]
             cnt[tag] = (sum(1 for r in ans if not any(json.loads(r)[:3])), len(ans))
-        print("\n===== diag4 (empty, requests):", cnt, flush=True)
-        ok = cnt.get("locked", (1, 0))[0] == 0 and cnt.get("locked", (0, 0))[1] > 0
+        print("\n===== diag4 (empty, requests):", cnt, "passes identical:", res, flush=True)
+        ok = res.get("locked", False) and cnt.get("locked", (1, 0))[0] == 0 and cnt.get("locked", (0, 0))[1] > 0
         print("RESULT", "PASS" if ok else "FAIL", flush=True)
         return 0 if ok else 1
     if a.diag3:
