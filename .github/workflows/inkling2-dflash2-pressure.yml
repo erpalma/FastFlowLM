@@ -51,7 +51,7 @@ jobs:
           - { shard: 3, arm: probe }
           - { shard: 4, arm: probe }
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 45
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read
@@ -104,7 +104,7 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag5 10 --arm ${{ matrix.arm }} *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag5 8 --arm ${{ matrix.arm }} *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

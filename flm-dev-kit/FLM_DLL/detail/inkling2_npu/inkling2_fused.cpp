@@ -485,6 +485,10 @@ void inkling2_fused::diag_resync() {
     this->cw.sync_to_device();
 }
 
+void inkling2_fused::diag_resend_src() {
+    for (auto& s : this->src) s.w->sync_to_device();
+}
+
 std::string inkling2_fused::diag_regions(const model& m, int p_end) {
     const int p0 = this->pos0;
     std::string out;

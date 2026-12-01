@@ -161,6 +161,7 @@ public:
     void diag_snapshot();
     std::string diag_regions(const inkling2_host::model& m, int p_end);
     void diag_resync();   // controller and layer weights back to the device
+    void diag_resend_src();   // the shared weight buffers (read by device address, no run argument) synced to the device
     int loaded_at() const { return this->pos0; }
 
 private:

@@ -188,7 +188,12 @@ bool inkling2_npu::Impl::decode_diag(int id) {
         for (int c = 0; c < D; c++) k += (x[c] & 0x7F80u) == 0x7F80u;
         return k;
     };
-    auto sick = [&](const float* f, int xb) { return nonfin(f, VOCAB) > 0 || pinned(f, VOCAB) > VOCAB / 2 || xb > 0; };
+    // INKLING2_DEC_CHECK_FORCE=1 (a local test of the path): the first check and the first two retries count as sick
+    static int force = [] { const char* e = std::getenv("INKLING2_DEC_CHECK_FORCE"); return e && e[0] == '1' ? 3 : 0; }();
+    auto sick = [&](const float* f, int xb) {
+        if (force > 0) return force-- > 0;
+        return nonfin(f, VOCAB) > 0 || pinned(f, VOCAB) > VOCAB / 2 || xb > 0;
+    };
     const int bad = nonfin(this->logits_f32.data(), VOCAB), pin = pinned(this->logits_f32.data(), VOCAB), xb = xbad();
     if (!sick(this->logits_f32.data(), xb)) return false;
     const auto t0 = std::chrono::steady_clock::now();
@@ -235,38 +240,64 @@ bool inkling2_npu::Impl::decode_diag(int id) {
     }
     std::fprintf(stderr, "DECCHK device: %s\n", this->fused->diag_regions(this->model, pos + 1).c_str());
     if (this->dev_ids.empty()) {
-        // the same token again from a fresh load (the controller weights resent too)
-        this->fused->diag_resync();
-        this->fused->load_state(this->model);
-        this->fused->begin_token(id);
-        const bool ran = this->fused->run_token();
-        int bad2 = -1, pin2 = -1, xb2 = -1;
-        bool sick2 = true;
-        if (ran) {
-            xb2 = xbad();
-            if (this->fused->lm_on_npu()) this->fused->logits(this->logits_f32.data());
-            else {
-                const uint16_t* x = this->fused->x_out();
-                this->fused_x.resize(D);
-                for (int c = 0; c < D; c++) {
-                    const uint32_t u = (uint32_t)x[c] << 16;
-                    std::memcpy(&this->fused_x[c], &u, 4);
+        // the same token again from a fresh load (the controller weights resent too): plainly, then after the shared
+        // weight buffers are synced to the device, then after a prefill run per layer (each takes its layer's weight
+        // buffer as a run argument; the decode reads them by device address only)
+        auto retry = [&](const char* what) {
+            this->fused->diag_resync();
+            this->fused->load_state(this->model);
+            this->fused->begin_token(id);
+            const bool ran = this->fused->run_token();
+            int bad2 = -1, pin2 = -1, xb2 = -1;
+            bool sick2 = true;
+            if (ran) {
+                xb2 = xbad();
+                if (this->fused->lm_on_npu()) this->fused->logits(this->logits_f32.data());
+                else {
+                    const uint16_t* x = this->fused->x_out();
+                    this->fused_x.resize(D);
+                    for (int c = 0; c < D; c++) {
+                        const uint32_t u = (uint32_t)x[c] << 16;
+                        std::memcpy(&this->fused_x[c], &u, 4);
+                    }
+                    lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
                 }
-                lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
+                bad2 = nonfin(this->logits_f32.data(), VOCAB);
+                pin2 = pinned(this->logits_f32.data(), VOCAB);
+                sick2 = sick(this->logits_f32.data(), xb2);
             }
-            bad2 = nonfin(this->logits_f32.data(), VOCAB);
-            pin2 = pinned(this->logits_f32.data(), VOCAB);
-            sick2 = sick(this->logits_f32.data(), xb2);
+            std::fprintf(stderr, "DECCHK retry on the NPU %s: %s, logits %d non-finite, %d at -SOFTCAP, x %d non-finite\n", what,
+                         ran ? "ran" : "DID NOT COMPLETE", bad2, pin2, xb2);
+            return ran ? (sick2 ? 1 : 0) : 2;   // 0 good, 1 still sick, 2 did not complete
+        };
+        int r = retry("(plain)");
+        if (r == 1) {
+            const auto ts = std::chrono::steady_clock::now();
+            this->fused->diag_resend_src();
+            std::fprintf(stderr, "DECCHK weight buffers synced to the device (%.0f ms)\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
+            r = retry("(after the weight sync)");
         }
-        std::fprintf(stderr, "DECCHK retry on the NPU: %s, logits %d non-finite, %d at -SOFTCAP, x %d non-finite\n",
-                     ran ? "ran" : "DID NOT COMPLETE", bad2, pin2, xb2);
-        if (ran && !sick2) {
+        if (r == 1 && this->prefill) {
+            const auto ts = std::chrono::steady_clock::now();
+            const int T = 64;
+            std::vector<float> O((size_t)T * QD, 0.0f), y((size_t)T * D);
+            int done = 0;
+            {
+                inkling2_array_lock array(this->prefill->switched());
+                for (int il = 0; il < NL; il++) done += this->prefill->attn_out(il, O.data(), T, y.data(), nullptr) ? 1 : 0;
+            }
+            std::fprintf(stderr, "DECCHK prefill o-projection run on %d of %d layers (%.0f ms, output %d non-finite)\n", done, NL,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(), nonfin(y.data(), (int)y.size()));
+            r = retry("(after a prefill run per layer)");
+        }
+        if (r == 0) {
             std::fprintf(stderr, "DECCHK device after the retry: %s\n", this->fused->diag_regions(this->model, pos + 1).c_str());
             this->fused->end_token();
             this->dev_ids.push_back(id);
             return true;
         }
-        if (!ran) this->fused.reset();
+        if (r == 2) this->fused.reset();
     }
     // the host takes the token (replaying the device's); the device reloads at the next token
     this->on_device = false;
