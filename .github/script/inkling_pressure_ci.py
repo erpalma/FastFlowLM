@@ -20,7 +20,7 @@ first failure, so nothing piles up on an NPU that stopped answering:
      inkling-2:mini
   7. flm bench inkling-2-dflash2:mini then inkling-2:mini, 3 iterations
 """
-import argparse, glob, os, shutil, subprocess, sys, time
+import argparse, glob, json, os, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = "flm.exe" if os.name == "nt" else "flm"
@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--diag", type=int, default=0, help="kill-switch determinism study with this many passes")
     ap.add_argument("--diag2", type=int, default=0, help="long-prompt empty-answer study with this many passes")
+    ap.add_argument("--diag4", type=int, default=0, help="build-lock A/B (INKLING2_BUILD_LOCK=0 vs 1) with this many passes")
     ap.add_argument("--diag3", type=int, default=0, help="NaN-locating study (INKLING2_NAN_CHECK=1) with this many passes")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
@@ -75,6 +76,22 @@ def main():
         if not step(f"pull {m}", [flm(a.new), "pull", m], 3600):
             print("RESULT FAIL")
             return 1
+    if a.diag4:
+        # the empty-answer prompts, 8 tokens each (the non-finite prefill shows from the first one), on one runner: the old
+        # unlocked kernel builds, then the fix
+        n = ["--seconds", "0", "--passes", str(a.diag4), "--only", "text3414,text3433,text3425", "--gen", "8",
+             "--server-env", "FLM_LOG_RAW_OUTPUT=1"]
+        res, cnt = {}, {}
+        for tag, env in (("unlocked", ["INKLING2_BUILD_LOCK=0"]), ("locked", []),):
+            ev = [x for e in env for x in ("--server-env", e)]
+            res[tag] = press(a.new, out, tag, BASE, *n, *ev, "--dump", j(f"dump_{tag}.json"))
+            d = json.load(open(j(f"dump_{tag}.json"))) if os.path.exists(j(f"dump_{tag}.json")) else {}
+            ans = [r for p in d.values() for pr in p.values() for r in pr]
+            cnt[tag] = (sum(1 for r in ans if not any(json.loads(r)[:3])), len(ans))
+        print("\n===== diag4 (empty, requests):", cnt, flush=True)
+        ok = cnt.get("locked", (1, 0))[0] == 0 and cnt.get("locked", (0, 0))[1] > 0
+        print("RESULT", "PASS" if ok else "FAIL", flush=True)
+        return 0 if ok else 1
     if a.diag3:
         # the diag engine logs the first non-finite value of each prefill stage (NANCHK lines in the server log)
         ok = press(a.new, out, "nan", BASE, "--seconds", "0", "--passes", str(a.diag3), "--only", "text3414,text3433,text3425",

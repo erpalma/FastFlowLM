@@ -483,6 +483,13 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     // every dispatch's sequence, ELF and kernel depend only on the counts: built on worker threads while the host
     // packs (about 1 ms each, most of it the ELF and the kernel object). The first gate_up's alone, so the NPU
     // starts as soon as its x is packed; the others once it runs (they would compete with it for the cores)
+    // DIAG: INKLING2_BUILD_LOCK=0 makes the ELF and kernel objects and the expert submits unlocked again (the old way)
+    static const bool build_lock = [] { const char* e = std::getenv("INKLING2_BUILD_LOCK"); return !(e && e[0] == '0'); }();
+    auto xrt_lock = [this] {
+        std::unique_lock<std::mutex> l(this->npu_mu, std::defer_lock);
+        if (build_lock) l.lock();
+        return l;
+    };
     std::vector<std::future<void>> built_gu(G), built_dn(G);
     int first = 0;
     while (first < G && !live[first]) first++;
@@ -496,6 +503,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
                                     (down ? B.down + e * dn_bytes : B.gate_up + e * gu_bytes)});
             npu_app& a = down ? this->app_dn[g] : this->app_gu[g];
             mm::gen_batch(a.seq(), down ? DIN_DOWN : DIN, down ? FF_PAD : D, NPAD_D, jobs);
+            auto lock = xrt_lock();
             a.update_ctrl_seq();
         };
         (down ? built_dn : built_gu)[g] = std::async(std::launch::async, build, down);
@@ -538,8 +546,11 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         mark("packed gu" + std::to_string(g));
         built_gu[g].get();
         clk::time_point tsub = clk::now();
-        gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.w);
-        gu[g].start();
+        {
+            auto lock = xrt_lock();
+            gu[g] = this->app_gu[g].create_run(chain ? this->ea : this->egu, this->ex, B.w);
+            gu[g].start();
+        }
         this->npu_s[5] += since(tsub);
         this->npu_sn[5]++;
         mark("started gu" + std::to_string(g));
@@ -555,6 +566,7 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
             // the down reads what the gate_up run writes: queued behind it, no host step
             t = clk::now();
             built_dn[g].get();
+            auto lock = xrt_lock();
             dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
             dn[g].start();
             this->runs++;
@@ -565,7 +577,10 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         clk::time_point t = clk::now();
         built_dn[g].get();
         clk::time_point tsub = clk::now();
-        dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
+        {
+            auto lock = xrt_lock();
+            dn[g] = this->app_dn[g].create_run(this->ey, this->ea, B.w);
+        }
         this->npu_s[6] += since(tsub);
         this->t[8] += since(t);
     };
@@ -607,7 +622,10 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         }
         this->ea.sync_range_to_device_exact(bfp::bytes(r0, DIN_DOWN), bfp::bytes(r1 - r0, DIN_DOWN));
         clk::time_point tsub = clk::now();
-        dn[g].start();
+        {
+            auto lock = xrt_lock();
+            dn[g].start();
+        }
         this->npu_s[6] += since(tsub);
         this->npu_sn[6]++;
         mark("started dn" + std::to_string(g));

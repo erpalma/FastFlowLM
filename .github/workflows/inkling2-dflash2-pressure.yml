@@ -8,8 +8,9 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
-# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a) with this branch's inkling2_npu.dll (the
-# INKLING2_NAN_CHECK diag engine), NaN-locating study (--diag3 20, about 26 min).
+# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a) with this branch's inkling2_npu.dll (expert
+# kernel builds under the NPU lock, INKLING2_BUILD_LOCK=0 the old way), build-lock A/B on one runner (--diag4 6, about
+# 28 min).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -82,7 +83,7 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag3 20 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag4 6 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -333,6 +333,7 @@ def main():
     ap.add_argument("--passes", type=int, default=2, help="reference passes (plain + stream each)")
     ap.add_argument("--dump", help="every pass's answers, JSON {pass: {name: [plain, stream]}}")
     ap.add_argument("--only", help="comma list of request names to keep")
+    ap.add_argument("--gen", type=int, default=0, help="max_tokens of every request (0: each request's own)")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--switch-model")
     ap.add_argument("--switch-cycles", type=int, default=3)
@@ -345,6 +346,9 @@ def main():
     if a.only:
         keep = a.only.split(",")
         reqs = [r for r in reqs if r[0] in keep]
+    if a.gen:
+        for _, b in reqs:
+            b["max_tokens"] = a.gen
     print(len(reqs), "distinct requests", flush=True)
     if a.port:
         if not a.pid and os.environ.get("FLM_PID_FILE"):   # a server started by a wrapper script
