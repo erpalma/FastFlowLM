@@ -163,8 +163,10 @@ void inkling2_npu::Impl::decode_npu(int id) {
     this->dev_ids.push_back(id);
 }
 
-// DIAG (pressure branch only): non-finite decode logits -> where (lm_head or decode, host state, device state), then a
-// retry on the NPU from a fresh load (first device token only), then the host; true if it took the token
+// DIAG (pressure branch only): sick decode logits (non-finite, or pinned at -SOFTCAP: softcap's exp16 clamp maps a NaN
+// lm_head output to exactly -SOFTCAP, a flat vector whose argmax is token 0) or a non-finite x -> where (lm_head or
+// decode, host state, device state), then a retry on the NPU from a fresh load (first device token only), then the host;
+// true if it took the token
 bool inkling2_npu::Impl::decode_diag(int id) {
     auto nonfin = [](const float* f, int n) {
         int k = 0;
@@ -175,18 +177,36 @@ bool inkling2_npu::Impl::decode_diag(int id) {
         }
         return k;
     };
+    auto pinned = [](const float* f, int n) {
+        int k = 0;
+        for (int i = 0; i < n; i++) k += f[i] <= -SOFTCAP;
+        return k;
+    };
     auto xbad = [this] {
         const uint16_t* x = this->fused->x_out();
         int k = 0;
         for (int c = 0; c < D; c++) k += (x[c] & 0x7F80u) == 0x7F80u;
         return k;
     };
-    const int bad = nonfin(this->logits_f32.data(), VOCAB);
-    if (!bad) return false;
+    auto sick = [&](const float* f, int xb) { return nonfin(f, VOCAB) > 0 || pinned(f, VOCAB) > VOCAB / 2 || xb > 0; };
+    const int bad = nonfin(this->logits_f32.data(), VOCAB), pin = pinned(this->logits_f32.data(), VOCAB), xb = xbad();
+    if (!sick(this->logits_f32.data(), xb)) return false;
     const auto t0 = std::chrono::steady_clock::now();
     const int pos = this->fused->position(), p0 = this->fused->loaded_at();
-    std::fprintf(stderr, "DECCHK token at position %d (device loaded at %d, %zu device tokens since): logits %d non-finite, x %d non-finite, lm_head %s\n",
-                 pos, p0, this->dev_ids.size(), bad, xbad(), this->fused->lm_on_npu() ? "npu" : "host");
+    std::fprintf(stderr, "DECCHK token at position %d (device loaded at %d, %zu device tokens since): logits %d non-finite, %d at -SOFTCAP, x %d non-finite, lm_head %s\n",
+                 pos, p0, this->dev_ids.size(), bad, pin, xb, this->fused->lm_on_npu() ? "npu" : "host");
+    if (xb == 0 && this->fused->lm_on_npu()) {
+        // x is finite: the host's lm_head on the same x tells the NPU lm_head from the decode
+        const uint16_t* x = this->fused->x_out();
+        std::vector<float> xf(D), lg(VOCAB_PAD);
+        for (int c = 0; c < D; c++) {
+            const uint32_t u = (uint32_t)x[c] << 16;
+            std::memcpy(&xf[c], &u, 4);
+        }
+        lm_head(this->model.w(), xf.data(), lg.data());
+        std::fprintf(stderr, "DECCHK host lm_head on the device x: logits %d non-finite, %d at -SOFTCAP\n", nonfin(lg.data(), VOCAB),
+                     pinned(lg.data(), VOCAB));
+    }
     // the host state the device was loaded from
     {
         std::vector<u16> r(KVD);
@@ -220,7 +240,8 @@ bool inkling2_npu::Impl::decode_diag(int id) {
         this->fused->load_state(this->model);
         this->fused->begin_token(id);
         const bool ran = this->fused->run_token();
-        int bad2 = -1, xb2 = -1;
+        int bad2 = -1, pin2 = -1, xb2 = -1;
+        bool sick2 = true;
         if (ran) {
             xb2 = xbad();
             if (this->fused->lm_on_npu()) this->fused->logits(this->logits_f32.data());
@@ -234,9 +255,12 @@ bool inkling2_npu::Impl::decode_diag(int id) {
                 lm_head(this->model.w(), this->fused_x.data(), this->logits_f32.data());
             }
             bad2 = nonfin(this->logits_f32.data(), VOCAB);
+            pin2 = pinned(this->logits_f32.data(), VOCAB);
+            sick2 = sick(this->logits_f32.data(), xb2);
         }
-        std::fprintf(stderr, "DECCHK retry on the NPU: %s, logits %d non-finite, x %d non-finite\n", ran ? "ran" : "DID NOT COMPLETE", bad2, xb2);
-        if (ran && bad2 == 0) {
+        std::fprintf(stderr, "DECCHK retry on the NPU: %s, logits %d non-finite, %d at -SOFTCAP, x %d non-finite\n",
+                     ran ? "ran" : "DID NOT COMPLETE", bad2, pin2, xb2);
+        if (ran && !sick2) {
             std::fprintf(stderr, "DECCHK device after the retry: %s\n", this->fused->diag_regions(this->model, pos + 1).c_str());
             this->fused->end_token();
             this->dev_ids.push_back(id);
@@ -249,8 +273,8 @@ bool inkling2_npu::Impl::decode_diag(int id) {
     if (!this->dev_ids.empty()) this->model.run(this->dev_ids.data(), (int)this->dev_ids.size(), nullptr);
     this->dev_ids.clear();
     this->model.run(&id, 1, this->logits_f32.data());
-    std::fprintf(stderr, "DECCHK host run: logits %d non-finite (%.0f ms in the check)\n", nonfin(this->logits_f32.data(), VOCAB),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    std::fprintf(stderr, "DECCHK host run: logits %d non-finite, %d at -SOFTCAP (%.0f ms in the check)\n",
+                 nonfin(this->logits_f32.data(), VOCAB), pinned(this->logits_f32.data(), VOCAB), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 

@@ -11,7 +11,7 @@
 # Diagnostic revision: diag2's prompts on inkling-2:mini, 10 passes per runner (about 25 min): shards 1-2 the released
 # v1.0.14 Windows package as shipped (stock), shards 3-4 the package of run 46468801712 (commit 2717fb9a) with this
 # branch's inkling2_npu.dll and the decode NaN probe on (INKLING2_DEC_CHECK=1: non-finite decode logits -> host / device
-# state checks, an NPU retry from a fresh load, then the host).
+# state checks, an NPU retry from a fresh load, then the host; logits pinned at -SOFTCAP = NaN lm_head output).
 
 name: inkling-2-dflash2 pressure (temporary)
 
