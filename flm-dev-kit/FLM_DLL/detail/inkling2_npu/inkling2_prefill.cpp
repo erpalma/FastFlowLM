@@ -482,8 +482,8 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
         }
     // every dispatch's sequence, ELF and kernel depend only on the counts: built on worker threads while the host
     // packs (about 1 ms each, most of it the ELF and the kernel object). The first gate_up's alone, so the NPU
-    // starts as soon as its x is packed; the others once it runs (they would compete with it for the cores)
-    // DIAG: INKLING2_BUILD_LOCK=0 makes the ELF and kernel objects and the expert submits unlocked again (the old way)
+    // starts as soon as its x is packed; the others once it runs, one at a time on one worker thread, in NPU order
+    // DIAG: INKLING2_BUILD_LOCK=0 makes the ELF and kernel objects and the expert submits unlocked and each build on its own thread again (the old way)
     static const bool build_lock = [] { const char* e = std::getenv("INKLING2_BUILD_LOCK"); return !(e && e[0] == '0'); }();
     auto xrt_lock = [this] {
         std::unique_lock<std::mutex> l(this->npu_mu, std::defer_lock);
@@ -493,28 +493,51 @@ bool inkling2_prefill::experts(int il, const float* x, int T, const int* token_o
     std::vector<std::future<void>> built_gu(G), built_dn(G);
     int first = 0;
     while (first < G && !live[first]) first++;
-    auto launch = [&](int g, bool down) {
-        auto build = [&, g](bool down) {
-            std::vector<mm::job> jobs;
-            for (int i = e0[g]; i < e0[g + 1]; i++)
-                if (const int e = ord[i]; count[e])
-                    jobs.push_back({(uint32_t)count[e], (uint32_t)bfp::bytes(row0[e], down ? DIN_DOWN : DIN),
-                                    !down && chain ? (uint32_t)bfp::bytes(row0[e], DIN_DOWN) : row0[e] * NPAD_D,
-                                    (down ? B.down + e * dn_bytes : B.gate_up + e * gu_bytes)});
-            npu_app& a = down ? this->app_dn[g] : this->app_gu[g];
-            mm::gen_batch(a.seq(), down ? DIN_DOWN : DIN, down ? FF_PAD : D, NPAD_D, jobs);
-            auto lock = xrt_lock();
-            a.update_ctrl_seq();
-        };
-        (down ? built_dn : built_gu)[g] = std::async(std::launch::async, build, down);
+    auto build = [&](int g, bool down) {
+        std::vector<mm::job> jobs;
+        for (int i = e0[g]; i < e0[g + 1]; i++)
+            if (const int e = ord[i]; count[e])
+                jobs.push_back({(uint32_t)count[e], (uint32_t)bfp::bytes(row0[e], down ? DIN_DOWN : DIN),
+                                !down && chain ? (uint32_t)bfp::bytes(row0[e], DIN_DOWN) : row0[e] * NPAD_D,
+                                (down ? B.down + e * dn_bytes : B.gate_up + e * gu_bytes)});
+        npu_app& a = down ? this->app_dn[g] : this->app_gu[g];
+        mm::gen_batch(a.seq(), down ? DIN_DOWN : DIN, down ? FF_PAD : D, NPAD_D, jobs);
+        auto lock = xrt_lock();
+        a.update_ctrl_seq();
     };
-    if (first < G) launch(first, false);
+    std::vector<std::promise<void>> done_gu(G), done_dn(G);
+    std::future<void> worker;
+    if (first < G) built_gu[first] = std::async(std::launch::async, build, first, false);
     auto launch_rest = [&] {
-        for (int g = first; g < G; g++) {
-            if (!live[g]) continue;
-            if (g != first) launch(g, false);
-            launch(g, true);
+        if (!build_lock) {   // DIAG: the old way, every build on its own thread
+            for (int g = first; g < G; g++) {
+                if (!live[g]) continue;
+                if (g != first) built_gu[g] = std::async(std::launch::async, build, g, false);
+                built_dn[g] = std::async(std::launch::async, build, g, true);
+            }
+            return;
         }
+        // gate_up 1, down 0, gate_up 2, down 1, ... over the live groups
+        std::vector<std::pair<int, bool>> todo;
+        int prev = first;
+        for (int g = first + 1; g <= G; g++) {
+            if (g < G && !live[g]) continue;
+            if (g < G) todo.push_back({g, false});
+            todo.push_back({prev, true});
+            prev = g;
+        }
+        for (const auto& [g, down] : todo) (down ? built_dn : built_gu)[g] = (down ? done_dn : done_gu)[g].get_future();
+        worker = std::async(std::launch::async, [&, todo] {
+            for (const auto& [g, down] : todo) {
+                std::promise<void>& p = (down ? done_dn : done_gu)[g];
+                try {
+                    build(g, down);
+                    p.set_value();
+                } catch (...) {
+                    p.set_exception(std::current_exception());
+                }
+            }
+        });
     };
     // the 16-row groups of group g: (expert, first row)
     auto units = [&](int g) {

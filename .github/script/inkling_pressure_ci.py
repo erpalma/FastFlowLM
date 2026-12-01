@@ -57,7 +57,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--diag", type=int, default=0, help="kill-switch determinism study with this many passes")
     ap.add_argument("--diag2", type=int, default=0, help="long-prompt empty-answer study with this many passes")
-    ap.add_argument("--diag4", type=int, default=0, help="build-lock A/B (INKLING2_BUILD_LOCK=0 vs 1) with this many passes")
+    ap.add_argument("--diag4", type=int, default=0, help="build-lock A/B (INKLING2_BUILD_LOCK=0 vs the default) with this many passes")
     ap.add_argument("--diag3", type=int, default=0, help="NaN-locating study (INKLING2_NAN_CHECK=1) with this many passes")
     a = ap.parse_args()
     out = os.path.abspath(a.out)

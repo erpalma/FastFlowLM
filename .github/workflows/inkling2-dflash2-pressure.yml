@@ -9,8 +9,8 @@
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
 # Diagnostic revision: the package of run 46468801712 (commit 2717fb9a) with this branch's inkling2_npu.dll (expert
-# kernel builds under the NPU lock, INKLING2_BUILD_LOCK=0 the old way), build-lock A/B on one runner (--diag4 6, about
-# 28 min).
+# kernel builds on one worker thread under the NPU lock, INKLING2_BUILD_LOCK=0 the old way), build-lock A/B on each of
+# two runners at once (--diag4 13, about 25 min each).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -39,10 +39,14 @@ jobs:
       runtimes: xrt
 
   pressure-win:
-    name: Pressure Windows
+    name: Pressure Windows ${{ matrix.shard }}
     needs: engines
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: [self-hosted, windows, x64, npu, sweep]
-    timeout-minutes: 60
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read
@@ -83,12 +87,12 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag4 6 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag4 13 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: inkling2-dflash2-pressure-win
+          name: inkling2-dflash2-pressure-win-${{ matrix.shard }}
           path: pressure-out
           if-no-files-found: ignore
           retention-days: 14
