@@ -158,6 +158,7 @@ struct inkling2_npu::Impl {
     bool state_fits(const hybrid_engine_state& st) const;
     /// \brief one decode token on the NPU (host fallback if a run fails): logits_f32
     void decode_npu(int id);
+    bool decode_diag(int id);   // DIAG (pressure branch only, INKLING2_DEC_CHECK=1)
     /// \brief the batched verify on the NPU (false: not available / a run failed, nothing changed: the host verifies)
     bool verify_npu(const int* ids, float* logits);
     void make_v8();

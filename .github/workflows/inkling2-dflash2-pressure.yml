@@ -8,10 +8,10 @@
 # inkling-2:mini reference, the two kill switches identical to it, prefix cache off and on hammers with mid-prefill and
 # mid-decode cancels, load/unload cycles, and flm bench. No deliberate hangs.
 # Needs the drafter package where flm pull finds it (published, or already under the runner's FLM_MODEL_PATH).
-# Diagnostic revision: the package of run 46468801712 (commit 2717fb9a) with this branch's inkling2_npu.dll (expert
-# kernel builds on one worker thread under the NPU lock with directly written ELFs; INKLING2_BUILD_LOCK=0 plus
-# INKLING2_AIEBU=1 the old way), build-lock A/B with diag2's prompts on each of two runners at once (--diag4 6, about
-# 28 min each).
+# Diagnostic revision: diag2's prompts on inkling-2:mini, 10 passes per runner (about 25 min): shards 1-2 the released
+# v1.0.14 Windows package as shipped (stock), shards 3-4 the package of run 46468801712 (commit 2717fb9a) with this
+# branch's inkling2_npu.dll and the decode NaN probe on (INKLING2_DEC_CHECK=1: non-finite decode logits -> host / device
+# state checks, an NPU retry from a fresh load, then the host).
 
 name: inkling-2-dflash2 pressure (temporary)
 
@@ -45,7 +45,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        include:
+          - { shard: 1, arm: stock }
+          - { shard: 2, arm: stock }
+          - { shard: 3, arm: probe }
+          - { shard: 4, arm: probe }
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 45
     permissions:
@@ -54,22 +58,34 @@ jobs:
     steps:
       - name: Clean workspace
         shell: powershell
-        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, libs, pressure-out
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue new, libs, pressure-out, stock.zip
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/script
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arm == 'probe'
         with:
           name: fastflowlm-windows-2717fb9a56fdb4b4e35caac280e39669d9e93823
           path: new
           run-id: 46468801712
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arm == 'probe'
         with:
           name: devkit-libs-win-xrt
           path: libs
+      - name: Stock package (v1.0.14)
+        if: matrix.arm == 'stock'
+        shell: powershell
+        run: |
+          Invoke-WebRequest -UseBasicParsing -OutFile stock.zip `
+            https://github.com/ROCm/FastFlowLM/releases/download/v1.0.14/fastflowlm_1.0.14_windows_amd64.zip
+          Expand-Archive -Force stock.zip new
+          Remove-Item stock.zip
+          if (-not (Test-Path new\flm.exe)) { throw "no flm.exe in the v1.0.14 package" }
       - name: Diag engine
+        if: matrix.arm == 'probe'
         shell: powershell
         run: |
           Get-FileHash new\inkling2_npu.dll, libs\inkling2_npu.dll | Format-Table Hash, Path
@@ -88,12 +104,12 @@ jobs:
           Get-Process -Name flm -ErrorAction SilentlyContinue | Format-Table Id, Path
           Get-FileHash new\inkling2_npu.dll | Format-Table Hash, Path
           New-Item -ItemType Directory -Force pressure-out | Out-Null
-          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag4 6 *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
+          python .github\script\inkling_pressure_ci.py --new new --out pressure-out --diag5 10 --arm ${{ matrix.arm }} *>&1 | Tee-Object -FilePath pressure-out\pressure-out.log
           if ($LASTEXITCODE -ne 0) { throw "pressure failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: inkling2-dflash2-pressure-win-${{ matrix.shard }}
+          name: inkling2-dflash2-pressure-win-${{ matrix.shard }}-${{ matrix.arm }}
           path: pressure-out
           if-no-files-found: ignore
           retention-days: 14

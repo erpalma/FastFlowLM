@@ -59,11 +59,37 @@ def main():
     ap.add_argument("--diag2", type=int, default=0, help="long-prompt empty-answer study with this many passes")
     ap.add_argument("--diag4", type=int, default=0, help="build-lock A/B (INKLING2_BUILD_LOCK=0 vs the default) with this many passes")
     ap.add_argument("--diag3", type=int, default=0, help="NaN-locating study (INKLING2_NAN_CHECK=1) with this many passes")
+    ap.add_argument("--diag5", type=int, default=0,
+                    help="diag2's prompts on inkling-2:mini only, this many passes; --arm stock (a released package) or probe "
+                         "(the decode NaN probe, INKLING2_DEC_CHECK=1)")
+    ap.add_argument("--arm", default="probe")
     a = ap.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
     j = lambda n: os.path.join(out, n)  # noqa: E731
     off = "--serve-args=--prefix-slots 0"
+
+    if a.diag5:
+        # one arm, empty answers counted; the probe's DECCHK lines (server log) printed
+        if not step(f"pull {BASE}", [flm(a.new), "pull", BASE], 3600):
+            print("RESULT FAIL")
+            return 1
+        ev = ["--server-env", "FLM_LOG_RAW_OUTPUT=1"] + (["--server-env", "INKLING2_DEC_CHECK=1"] if a.arm == "probe" else [])
+        ok = press(a.new, out, a.arm, BASE, "--seconds", "0", "--passes", str(a.diag5), "--only", LONG, *ev,
+                   "--dump", j(f"dump_{a.arm}.json"))
+        d = json.load(open(j(f"dump_{a.arm}.json"))) if os.path.exists(j(f"dump_{a.arm}.json")) else {}
+        ans = [r for p in d.values() for pr in p.values() for r in pr]
+        empty = sum(1 for r in ans if not any(json.loads(r)[:3]))
+        for f in glob.glob(os.path.join(out, "server-*.log")):
+            hits = [l for l in open(f, errors="replace")
+                    if l.startswith("DECCHK") or "did not complete" in l or "ERT_CMD_STATE" in l or "continues on the host" in l]
+            print(f"\n===== {os.path.basename(f)}: {len(hits)} probe / fallback lines", flush=True)
+            for l in hits[:300]:
+                print(l.rstrip(), flush=True)
+        print(f"\n===== diag5 {a.arm}: {empty} empty of {len(ans)} requests, passes identical: {ok}", flush=True)
+        good = empty == 0 and len(ans) > 0
+        print("RESULT", "PASS" if good else "FAIL", flush=True)
+        return 0 if good else 1
 
     miss = [f for f in ("verify.xclbin", "inkling2_verify.switches", "dflash2.xclbin")
             if not glob.glob(os.path.join(a.new, "**", FOLDER, f), recursive=True)]

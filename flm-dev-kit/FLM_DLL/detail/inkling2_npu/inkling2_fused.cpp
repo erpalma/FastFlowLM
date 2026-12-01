@@ -431,6 +431,132 @@ void inkling2_fused::load_state(const model& m) {
     this->io.sync_to_device();
     this->wt.sync_to_device();
     for (auto& g : this->gl) g.sync_to_device();
+    if (this->diag_on) {   // DIAG: each slot's per-head constants as loaded
+        this->snap_head.resize((size_t)NAPP * NKV * RING);
+        for (int j = 0; j < NAPP; j++) {
+            int arg;
+            size_t off, rs;
+            region(info(j).slot, arg, off, rs);
+            const uint8_t* R = (arg == 1 ? this->wt : this->gl[arg - 2]).data() + off;
+            for (int g = 0; g < NKV; g++) memcpy(this->snap_head.data() + ((size_t)j * NKV + g) * RING, R + g * rs, RING);
+        }
+    }
+}
+
+// DIAG ------------------------------------------------------------------------------------------------------------
+namespace {
+uint64_t diag_sum(const uint8_t* p, size_t n) {
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        s = (s ^ v) * 0x100000001B3ull;
+    }
+    for (; i < n; i++) s = (s ^ p[i]) * 0x100000001B3ull;
+    return s;
+}
+// bytes that differ, the first one's offset
+size_t diag_cmp(const uint8_t* a, const uint8_t* b, size_t n, size_t& first) {
+    size_t d = 0;
+    first = SIZE_MAX;
+    for (size_t i = 0; i < n; i += 4096) {
+        const size_t m = std::min<size_t>(4096, n - i);
+        if (!memcmp(a + i, b + i, m)) continue;
+        for (size_t k = 0; k < m; k++)
+            if (a[i + k] != b[i + k]) {
+                if (first == SIZE_MAX) first = i + k;
+                d++;
+            }
+    }
+    return d;
+}
+bool diag_bad16(u16 u) { return (u & 0x7F80u) == 0x7F80u; }
+}   // namespace
+
+void inkling2_fused::diag_snapshot() {
+    this->snap_cw.assign(this->cw.data(), this->cw.data() + this->cw.size());
+    this->snap_lw.assign(this->wt.data(), this->wt.data() + this->SW0);
+    this->snap_src.clear();
+    for (const auto& s : this->src) this->snap_src.push_back(diag_sum(s.w->data(), s.w->size()));
+}
+
+void inkling2_fused::diag_resync() {
+    this->cw.sync_to_device();
+}
+
+std::string inkling2_fused::diag_regions(const model& m, int p_end) {
+    const int p0 = this->pos0;
+    std::string out;
+    char b[512];
+    std::vector<u16> kr(KVD), vr(KVD);
+    int slots_head = 0, slots_rec = 0, slots_nf = 0;
+    for (int j = 0; j < NAPP; j++) {
+        const app_info I = info(j);
+        int arg;
+        size_t off, rs;
+        region(I.slot, arg, off, rs);
+        buffer<uint8_t>& bo = arg == 1 ? this->wt : this->gl[arg - 2];
+        const int used = I.glob ? p_end : std::min(p_end, SWA);
+        const size_t span = REC0 + (size_t)(used + KPU - 1) / KPU * UNIT;
+        for (int g = 0; g < NKV; g++) bo.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, span, off + g * rs);
+        // the per-head constants (the conv ring rows excluded: the run writes them)
+        size_t hd = 0, hf = SIZE_MAX;
+        for (int g = 0; g < NKV; g++) {
+            size_t f;
+            const size_t d = diag_cmp(this->snap_head.data() + ((size_t)j * NKV + g) * RING, bo.data() + off + g * rs, RING, f);
+            if (d && hf == SIZE_MAX) hf = (size_t)g * rs + f;
+            hd += d;
+        }
+        // the records loaded (positions before p0) against the host's rows; the run's own (p0 .. p_end - 1) finite
+        int rd = 0, rq = -1, nf = 0, nq = -1;
+        for (int q = I.glob ? 0 : std::max(0, p_end - SWA); q < p_end; q++) {
+            const int r = I.glob ? q : q % SWA;
+            bool diff = false, bad = false;
+            if (q < p0) {
+                m.slot_row(I.slot, q, false, kr.data());
+                m.slot_row(I.slot, q, true, vr.data());
+            }
+            for (int g = 0; g < NKV; g++) {
+                const uint8_t* u = bo.data() + off + g * rs + REC0 + (size_t)(r / KPU) * UNIT;
+                for (int c = 0; c < DH; c++) {
+                    const u16 k = ((const u16*)(u + (c / 8) * 128 + (r % KPU) * 16))[c % 8];
+                    const u16 v = ((const u16*)(u + 2048 + (r % KPU) * 256))[c];
+                    bad |= diag_bad16(k) || diag_bad16(v);
+                    if (q < p0) diff |= k != kr[g * DH + c] || v != vr[g * DH + c];
+                }
+            }
+            if (diff && rd++ == 0) rq = q;
+            if (bad && nf++ == 0) nq = q;
+        }
+        slots_head += hd != 0;
+        slots_rec += rd != 0;
+        slots_nf += nf != 0;
+        if (hd || rd || nf) {
+            snprintf(b, sizeof b, " [app %d slot %d %s: head %zu B (first %lld), records differing %d (first q %d), non-finite %d (first q %d)]",
+                     j, I.slot, I.glob ? "global" : "swa", hd, hd ? (long long)hf : (long long)-1, rd, rq, nf, nq);
+            out += b;
+        }
+    }
+    // the controller and layer weights (written once), the shared weight buffers (read only)
+    size_t f1, f2;
+    this->cw.sync_from_device();
+    const size_t dcw = diag_cmp(this->snap_cw.data(), this->cw.data(), this->snap_cw.size(), f1);
+    this->wt.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, this->SW0, 0);
+    const size_t dlw = diag_cmp(this->snap_lw.data(), this->wt.data(), this->SW0, f2);
+    int dsrc = 0;
+    std::string which;
+    for (size_t i = 0; i < this->src.size(); i++) {
+        this->src[i].w->sync_from_device();
+        if (diag_sum(this->src[i].w->data(), this->src[i].w->size()) != this->snap_src[i]) {
+            dsrc++;
+            which += " " + std::to_string(i);
+        }
+    }
+    snprintf(b, sizeof b, "slots with head diffs %d, record diffs %d, non-finite records %d; controller weights %zu B (first %lld), layer weights %zu B (first %lld, layer %lld +%lld), shared weight buffers changed %d:",
+             slots_head, slots_rec, slots_nf, dcw, dcw ? (long long)f1 : (long long)-1, dlw, dlw ? (long long)f2 : (long long)-1,
+             dlw ? (long long)(f2 / LW) : (long long)-1, dlw ? (long long)(f2 % LW) : (long long)-1, dsrc);
+    return std::string(b) + which + out;
 }
 
 void inkling2_fused::store_state(model& m) {
