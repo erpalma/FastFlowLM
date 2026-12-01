@@ -46,8 +46,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { shard: 1, arm: stock }
-          - { shard: 2, arm: stock }
+          - { shard: 1, arm: probe }
+          - { shard: 2, arm: probe }
           - { shard: 3, arm: probe }
           - { shard: 4, arm: probe }
     runs-on: [self-hosted, windows, x64, npu, sweep]
